@@ -81,7 +81,22 @@ Public endpoint (no auth required). Join the open-beta waitlist (contract `api.w
 **Response** `202` `{ "status": "received" }` — the same for a new email, an email already on the list,
 and a honeypot hit, so the endpoint cannot be used to check who has signed up
 **Response** `422` validation error
-**Response** `429` rate limited (per IP, `RATE_LIMIT_WAITLIST`, default `5/minute;30/hour`)
+**Response** `429` rate limited: per client network (IPv4 address, IPv6 /64; `RATE_LIMIT_WAITLIST`, default
+`5/minute;30/hour`) and, shared by every caller, a global ceiling (`RATE_LIMIT_WAITLIST_GLOBAL`, default
+`200/hour;2000/day`). The body is the same for both.
+**Response** `503` `Retry-After: 5` — the rate limiter's store is unavailable; the endpoint fails closed
+
+### `POST /api/waitlist/removal-requests`
+
+Public endpoint (no auth required). Ask for a waitlist entry to be removed (contract `api.waitlist v1`).
+Flags the entry for an admin to delete; nothing is deleted here.
+
+**Body** `{ email: string (≤254), website?: string }` — unknown fields are rejected; `website` is a honeypot.
+
+**Response** `202` `{ "status": "received" }` — the same whether the address was flagged, was already
+flagged, is not listed, or the honeypot was filled
+**Response** `422` validation error
+**Response** `429` rate limited per client network (`RATE_LIMIT_WAITLIST_REMOVAL`, default `3/minute;10/hour`)
 **Response** `503` `Retry-After: 5` — the rate limiter's store is unavailable; the endpoint fails closed
 
 ### `GET /api/auth/demo-login`
@@ -355,8 +370,10 @@ deleted — the record of who registered with which code is the point.
 
 List open-beta waitlist entries, oldest first (contract `api.waitlist v1`, ADR 0008).
 
-**Query** `status?: "waiting" | "invited"`, `offset?: int = 0`, `limit?: int = 50` (max 100)
-**Response** `200` `{ entries, total, offset, limit }`
+**Query** `status?: "waiting" | "invited"`, `removal_requested?: bool` (`true`: only entries a visitor asked
+to have removed; `false`: only the others), `offset?: int = 0`, `limit?: int = 50` (max 100)
+**Response** `200` `{ entries, total, offset, limit }`; each entry carries `removal_requested_at` (when a removal
+was first requested, or `null`). The invite response's `entry` carries it too.
 
 ### `POST /api/admin/waitlist/{entry_id}/invite`
 
