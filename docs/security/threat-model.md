@@ -1,6 +1,6 @@
 # StudyAIO threat model
 
-**Owner:** `safety` · **First written:** 2026-10-11 (M32 gate) · **Last delta:** 2026-12-05 (BETA-06, public waitlist)
+**Owner:** `safety` · **First written:** 2026-10-11 (M32 gate) · **Last delta:** 2026-12-05 (BETA-06c, removal route and the invite-path ruling)
 
 This is a living document. Every gate's Floors file links to it and adds a dated delta (§5).
 The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
@@ -29,8 +29,9 @@ The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
 ## 2. Actors
 
 - **Anonymous internet caller.** Reaches the reverse proxy, then `ui` and `api`. On prod, registration is invite-only.
-  From BETA-OPS on, the auth proxy lets this caller through to the SPA shell, `GET /api/auth/config` and
-  `POST /api/waitlist` and to nothing else (§5, 2026-12-05).
+  From BETA-OPS on, the auth proxy lets this caller through to the SPA shell, `GET /api/auth/config`,
+  `POST /api/waitlist` and `POST /api/waitlist/removal-requests` and to nothing else (§5, 2026-12-05,
+  BETA-06 and BETA-06c). The sign-up funnel stays behind the proxy (user ruling, 2026-12-05).
 - **Authenticated user (tenant).** Can be malicious toward other tenants (floor 1) or toward the operator's budget.
 - **Uploaded content.** This is attacker-controlled text that reaches the AI (prompt injection) and the parsers
   (PDF, DOCX and PPTX parsing in the worker pools, non-root uid 999 since SEC-006).
@@ -52,7 +53,7 @@ The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
 | B8 | Cost | Per-user quota, global daily ceilings and metering on upload, batch, retry, reclassify, merge, review-resolve, CourseOps, chat, Q&A, concepts and, since `421dfa9`, the instance-provider path of `POST /api/settings/test-ai` (QUOTA-01/COST-01, M32 G1). Every ADR 0003 request-time site's route checks the caller's quota before the spend and records against the caller (`test_floor3_request_time_ai_quota.py`) | Own-credential test-ai is rate limited (5/min) but not quota-checked, by design: it spends the user's money. Concepts records only a successful call; a failed provider call there is not metered |
 | B9 | CI/CD → prod | Images by SHA from GHCR. `deploy.sh` refuses without the encryption key (exit 68) or without a good pre-migration dump (exit 67), and migrates in a one-off container before start (R-028). `dependency-audit` CI job (pip-audit on the lock, npm audit high/critical; allowlist empty) | Since `8c64d1c` the key check runs the image's own `secret_box.check_startup()` (validity and test-key refusal) and `pip-audit` is pinned (`2.10.1`). The host's `deploy.sh` is a manually installed copy and can drift from the repo |
 | B10 | Telegram → bot webhook | Since SEC-015, `X-Telegram-Bot-Api-Secret-Token` is checked with `hmac.compare_digest` against `TELEGRAM_WEBHOOK_SECRET` before anything runs. Unset on a multi-user instance means every call is refused. An authentic update can only pair its chat with the row whose digest matches a `/start` code (SEC-014). Pinned in `test_floor2_telegram_webhook_secret.py` | Single-user with no secret accepts (ruled acceptable, SEC-015 §3). F1 and F2 are fixed: `configure_logging` caps every URL- or credential-logging library (`httpx`, `httpcore`, `googleapiclient`, `stripe`, `requests_oauthlib`, `oauthlib`, `botocore`, `boto3`, `urllib3`) at `WARNING` whatever `LOG_LEVEL` says. The secret must be 32-256 chars of `[A-Za-z0-9_-]` or the app refuses to start. Pairing codes never expire (R-048) |
-| B11 | Internet (past the auth proxy) → SPA shell, `GET /api/auth/config`, `POST /api/waitlist` (ADR 0008, BETA) | The only API routes the proxy bypasses. Every unauthenticated route is classified as opened or kept behind the proxy, and the two opened routes' response fields are pinned (`test_beta_public_surface.py`). The submit answers one constant `202` for a new address, a duplicate and a honeypot hit; `INSERT … ON CONFLICT DO NOTHING`, so the first write wins. Per-IP `5/minute;30/hour`, keyed on `request.client.host`, failing closed (`503`). No mail, task or AI call on the public trigger. Admin list, invite and delete are `require_role("admin")`. No submitted value in a log line or metric label | The per-IP key is only as good as `FORWARDED_ALLOW_IPS` and the proxy chain (B1); one IPv6 /64 is 2^64 buckets; no global ceiling on inserts. A duplicate costs one WAL flush less than a new address (timing, §5). The access log records the submitter's address and time, which the table does not |
+| B11 | Internet (past the auth proxy) → SPA shell, `GET /api/auth/config`, `POST /api/waitlist`, `POST /api/waitlist/removal-requests` (ADR 0008, BETA) | The only API routes the proxy bypasses. Every unauthenticated route is classified as opened or kept behind the proxy, and the three opened routes' response fields are pinned (`test_beta_public_surface.py`). Both waitlist routes answer one constant `202 {"status": "received"}` whatever happened. The submit is `INSERT … ON CONFLICT DO NOTHING`, so the first write wins; the removal request is one flag-only `UPDATE … WHERE removal_requested_at IS NULL` and deletes nothing. Per network (`waitlist_client_key`: the resolved peer, IPv6 by its /64): submit `5/minute;30/hour`, removal `3/minute;10/hour`; plus one shared bucket on the submit, `200/hour;2000/day`. All fail closed (`503`). No mail, task or AI call on either public trigger. Admin list, invite and delete are `require_role("admin")`. No submitted value in a log line or metric label | The per-network key is only as good as `FORWARDED_ALLOW_IPS` and the proxy chain (B1). A holder of a /48 or wider has many /64 buckets; the global ceiling bounds the inserts they can make, not the removal flags. The global ceiling lets a flood lock out real visitors for up to a day (accepted: a waitlist outage harms no data). A duplicate costs one WAL flush less than a new address (timing, §5). Anyone who knows an address can flag its entry for removal; an admin acts on the flag. The access log records the caller's address and time, which the table does not |
 
 ## 4. Out of scope or accepted
 
@@ -550,6 +551,7 @@ conditions in item 9.
    | `/vite.svg`, `/apple-touch-icon.png`, `/pwa-192x192.png`, `/pwa-512x512.png`, `/manifest.webmanifest` | GET, HEAD | icons and manifest the shell references |
    | `/api/auth/config` | GET | beta status and login options; six instance flags (pinned) |
    | `/api/waitlist` | POST | the waitlist form |
+   | `/api/waitlist/removal-requests` | POST | the removal-request form (added BETA-06c, below) |
 
    Keep behind the proxy (the default is everything else; these are listed because each is tempting
    or dangerous):
@@ -607,6 +609,9 @@ conditions in item 9.
     ADR consequences and accepted.
 
 ### 2026-12-05, BETA-07 (the sign-up funnel past the auth proxy)
+
+> **Superseded in outcome by the user ruling of 2026-12-05 (BETA-06c, below): the funnel stays closed.**
+> Neither Tier F nor Tier A is opened. The review below stands as the record of what opening would need.
 
 On 2026-12-05 the user chose to open the sign-up funnel past the auth proxy, so that people invited from the
 waitlist can register. This resolves BETA-06 finding 10(a). It makes the app's own authentication the internet
@@ -759,3 +764,67 @@ the funnel stays closed.
    tighter limits. Any new unauthenticated route fails
    `test_beta_every_unauthenticated_route_is_classified_for_the_proxy` until `safety` classifies it.
    That is intended: it is a new public surface and gets the same review as the submit route.
+
+### 2026-12-05, BETA-06c (removal route, tighter brakes, and the invite-path ruling)
+
+Reviewed `task/BETA-landing-waitlist` @ `b2da125`: BETA-03b (`POST /api/waitlist/removal-requests`, the
+global ceiling on the submit, the per-network key), `api.waitlist v1` as amended, and ADR 0008
+amendment (c). Pins: `services/app/tests/safety/test_beta_public_surface.py`. Verdict: **APPROVE**.
+
+1. **User ruling, 2026-12-05: the self-service sign-up funnel stays CLOSED.** BETA-07's Tier F and
+   Tier A are not opened. Login, register, the password and verification flows, OAuth, `/api/admin/*`
+   and every other route stay behind the auth proxy. The proxy bypasses exactly the BETA-06 item 9
+   list, which now includes the removal route. Opening the funnel later needs a new ADR 0008
+   amendment and a fresh `safety` review; BETA-07's conditions alone do not authorise it.
+2. **The invite path.** Inviting from the waitlist still issues an app invite bound to the entry's
+   address. Invitees still pass the auth proxy to reach `/register`, so the operator creates an
+   auth-proxy account for each invitee **before** sending the invite. The app neither creates nor
+   manages proxy accounts. This resolves BETA-06 finding 10(a). Consequences: each invitee holds two
+   credentials (proxy and app); invitations are manual and low-volume (accepted for a closed beta);
+   and the proxy remains the internet boundary in front of the app's own login, so a weakness in the
+   app's auth is reachable only by people the operator has admitted. [operator] When an invitee's
+   app account is deleted, or an invite is revoked, remove their proxy account too.
+3. **The auth hardening ships anyway, as BETA-08.** F1 (login timing oracle), F2 (forgot-password
+   waits on mail), F3 (OAuth sign-up ignores `REGISTRATION_MODE`), F4 (admin routes require MFA,
+   `ADMIN_REQUIRE_MFA`, default true), A1 (forgot-password per-recipient cooldown), A2 (consistent
+   password length bounds, including `LoginRequest.password`) and A3 (refuse to start with an `https`
+   base URL and insecure cookies) are being implemented as defence in depth, so the proxy is not the
+   only control on login, reset and admin access. The four strict xfails in
+   `test_beta07_signup_funnel.py` stay until BETA-08 lands and `safety` has reviewed it; when a fix
+   lands its xfail turns into an XPASS failure, which is the cue to remove it in that review.
+4. **Public-surface delta: `POST /api/waitlist/removal-requests`.** Unauthenticated, past the proxy,
+   classified in `PROXY_BYPASS_ROUTES` as an exact path, POST only (pinned: a GET would let a link or
+   a crawler file requests).
+   - **Response.** `202 {"status": "received"}` for flagged, no-change (unknown or already flagged)
+     and honeypot alike; the response model's fields are pinned to `{"status"}`. Shape errors (`422`)
+     never consult stored rows.
+   - **Write.** One `UPDATE waitlist_entries SET removal_requested_at = now WHERE email = :email AND
+     removal_requested_at IS NULL`. Each entry is written at most once, however often it is asked, so
+     the route cannot be used to churn the table. A honeypot hit issues no statement.
+   - **Brake.** `rate_limit_waitlist_removal = "3/minute;10/hour"`, keyed by `waitlist_client_key`
+     and by nothing else, failing closed under the `/api/waitlist` prefix. Pinned: the default string,
+     the key function, the windows as ceilings, and that the route reads that setting. No global
+     ceiling: it inserts nothing, and its writes are bounded by the number of entries.
+   - **Floor 1.** Returns no row; only `waitlist_service` touches the table (pinned, unchanged).
+   - **Floor 2.** One log event, `waitlist_removal_request`, with `outcome` only.
+     `studyaio_waitlist_removal_requests_total` has the single label `outcome`, and every increment
+     passes a literal from `WAITLIST_REMOVAL_OUTCOMES` (`flagged`, `no_change`, `honeypot`). Pinned by
+     AST, so a label carrying a submitted value fails the suite.
+   - **Floor 3.** No mail, task or AI call (the no-amplification pin now covers both routes).
+   - **Floor 4.** The request deletes nothing and updates only `waitlist_entries` (pinned). Removal
+     stays an admin action or account deletion, as in BETA-06 item 5.
+   - **Enumeration.** Timing differs as for the submit (an `UPDATE` with a WAL flush, against an index
+     probe, against no statement), and is accepted on the same grounds (BETA-06 item 6), at 10 per hour
+     per network.
+   - **Abuse, residual (accepted).** The caller is not authenticated, so anyone who knows an address
+     can flag its entry. The flag only queues it for an admin; nothing is lost if the admin declines.
+     Advisory, operator: for a flagged entry that has not been invited yet, deleting is harmless; for
+     an invited one, confirm by mail to the address first.
+   - **CSRF.** No cookie is read and the body must be JSON, so a cross-site form gains nothing.
+5. **BETA-06 residuals closed by BETA-03b.** Item 7(c): the per-network key buckets IPv6 by its /64 and
+   an IPv4-mapped address with its IPv4 address (pinned with examples; the key reads no header,
+   pinned). Item 7(d): the submit now has a shared bucket, `200/hour;2000/day` keyed on a constant
+   (pinned as ceilings, plus the exact default). New residual: a flood that spends the shared bucket
+   keeps real visitors off the waitlist for up to a day. Accepted: it loses no data, and the operator
+   can raise the setting. The proxy-side /64 limit in BETA-06 item 9 becomes defence in depth rather
+   than a condition.

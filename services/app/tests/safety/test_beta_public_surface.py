@@ -1,8 +1,9 @@
 """BETA-06: the public surface past the auth proxy, pinned (ADR 0008).
 
 Until BETA every request reached the app through the auth proxy. BETA-OPS opens
-exactly two API routes past it, ``GET /api/auth/config`` and
-``POST /api/waitlist``, plus the SPA shell. Everything else stays behind the
+exactly three API routes past it, ``GET /api/auth/config``,
+``POST /api/waitlist`` and ``POST /api/waitlist/removal-requests`` (BETA-03b),
+plus the SPA shell. Everything else stays behind the
 proxy. These pins hold the code side of that promise; the operator side is the
 path list in ``docs/security/threat-model.md`` § 5 (2026-12-05, BETA-06).
 
@@ -13,15 +14,19 @@ path list in ``docs/security/threat-model.md`` § 5 (2026-12-05, BETA-06).
 * **What the opened routes can return.** Their response models are pinned field
   by field, so nothing new reaches the internet by a schema edit.
 * **The waitlist brake.** Keyed on the transport peer that uvicorn's
-  proxy-header layer resolved (never a header the app reads itself), fails
-  closed, and no looser than ``5/minute;30/hour``.
-* **No amplification.** The public submit sends no mail, enqueues no task and
-  makes no AI call.
+  proxy-header layer resolved (never a header the app reads itself), per
+  network (IPv6 /64), fails closed. The submit is no looser than
+  ``5/minute;30/hour`` per network and ``200/hour;2000/day`` for everyone
+  together; the removal request no looser than ``3/minute;10/hour``.
+* **No amplification.** Neither public waitlist route sends mail, enqueues a
+  task or makes an AI call.
 * **Floor 1.** Only the waitlist service and the admin router touch
   ``WaitlistEntry``; the public route returns no row.
-* **Floor 2.** No log call in the waitlist code paths carries a submitted value.
+* **Floor 2.** No log call in the waitlist code paths carries a submitted value,
+  and the removal metric's only label is ``outcome``, set from literals.
 * **Floor 4.** A waitlist entry is not content. Its deletes touch only its own
-  table and no storage, and account deletion removes it before the users row.
+  table and no storage, a removal request deletes nothing, and account deletion
+  removes it before the users row.
 """
 
 from __future__ import annotations
@@ -44,6 +49,10 @@ PROXY_BYPASS_ROUTES: dict[str, str] = {
         "self-hosted and shows the app shell; returns instance flags only"
     ),
     "POST /api/waitlist": "ADR 0008: the waitlist form; answers one constant 202",
+    "POST /api/waitlist/removal-requests": (
+        "ADR 0008 / BETA-03b: asks for removal from the waitlist; one flag-only UPDATE, "
+        "answers the same constant 202 whatever happened"
+    ),
 }
 
 #: BETA-07 "funnel" tier: the unauthenticated half of the sign-up and sign-in
@@ -92,10 +101,21 @@ BYPASS_RESPONSE_FIELDS: dict[str, frozenset[str]] = {
         }
     ),
     "POST /api/waitlist": frozenset({"status"}),
+    "POST /api/waitlist/removal-requests": frozenset({"status"}),
 }
 
 #: ADR 0008 § 3 and § Amendment 10: a setting may get stricter, never looser.
 WAITLIST_LIMIT_CEILINGS = {60: 5, 3600: 30}
+#: User decision 2026-12-05 (BETA-06 review): one bucket all callers share.
+WAITLIST_GLOBAL_CEILINGS = {3600: 200, 86400: 2000}
+#: BETA-03b: removal requests insert nothing; per network only.
+WAITLIST_REMOVAL_CEILINGS = {60: 3, 3600: 10}
+#: The exact strings shipped as defaults; a change is a safety review.
+WAITLIST_LIMIT_DEFAULTS = {
+    "rate_limit_waitlist": "5/minute;30/hour",
+    "rate_limit_waitlist_global": "200/hour;2000/day",
+    "rate_limit_waitlist_removal": "3/minute;10/hour",
+}
 
 #: Names whose value is something a visitor typed (or the honeypot).
 SUBMITTED = frozenset({"email", "name", "institution", "field_of_study", "website", "honeypot"})
@@ -162,8 +182,12 @@ def test_beta_every_unauthenticated_route_is_classified_for_the_proxy():
     assert not stale, f"classified routes no longer unauthenticated, unlist them: {stale}"
 
 
-def test_beta_the_proxy_bypass_is_exactly_two_routes():
-    assert set(PROXY_BYPASS_ROUTES) == {"GET /api/auth/config", "POST /api/waitlist"}
+def test_beta_the_proxy_bypass_is_exactly_three_routes():
+    assert set(PROXY_BYPASS_ROUTES) == {
+        "GET /api/auth/config",
+        "POST /api/waitlist",
+        "POST /api/waitlist/removal-requests",
+    }
     tiers = (PROXY_BYPASS_ROUTES, FUNNEL_ROUTES, BEHIND_PROXY_UNAUTHENTICATED)
     for i, a in enumerate(tiers):
         for b in tiers[i + 1 :]:
@@ -195,12 +219,30 @@ def test_beta_bypass_routes_return_only_their_pinned_fields(key):
     )
 
 
-def test_beta_waitlist_submit_resolves_no_caller_and_reads_no_cookie():
-    route = _unauthenticated()["POST /api/waitlist"]
-    names = _names(_function(parse(WAITLIST_API), "join_waitlist"))
+@pytest.mark.parametrize(
+    ("key", "func"),
+    [
+        ("POST /api/waitlist", "join_waitlist"),
+        ("POST /api/waitlist/removal-requests", "request_waitlist_removal"),
+    ],
+)
+def test_beta_waitlist_routes_resolve_no_caller_and_read_no_cookie(key, func):
+    route = _unauthenticated()[key]
+    names = _names(_function(parse(WAITLIST_API), func))
     assert "cookies" not in names, "the public route must not read a session cookie"
     params = {p.name for p in route.dependant.query_params + route.dependant.cookie_params}
-    assert not params, f"POST /api/waitlist takes no query or cookie input: {params}"
+    assert not params, f"{key} takes no query or cookie input: {params}"
+
+
+def test_beta_the_removal_route_is_post_only():
+    """Exact path, one method: a GET would let a link or a crawler file requests."""
+    methods = {
+        method
+        for route in api_routes(_app())
+        if route.path == "/api/waitlist/removal-requests"
+        for method in route.methods - {"HEAD", "OPTIONS"}
+    }
+    assert methods == {"POST"}, methods
 
 
 # ── the brake ────────────────────────────────────────────────────────────
@@ -218,10 +260,111 @@ def test_beta_waitlist_limit_keys_on_the_resolved_transport_peer():
     assert limiter._key_func is get_remote_address
 
 
+def test_beta_waitlist_client_key_reads_no_header():
+    """The per-network key derives from the resolved peer, never a request header."""
+    names = _names(_function(parse(APP_ROOT / "core" / "rate_limit.py"), "waitlist_client_key"))
+    assert "get_remote_address" in names
+    assert not names & {"headers", "cookies", "query_params", "body", "json"}, names
+
+
+def _request(host: str):
+    from starlette.requests import Request
+
+    return Request({"type": "http", "client": (host, 1234), "headers": []})
+
+
+@pytest.mark.parametrize(
+    ("host", "bucket"),
+    [
+        ("203.0.113.7", "203.0.113.7"),
+        ("2001:db8:1:2:aaaa::1", "2001:db8:1:2::/64"),
+        ("2001:db8:1:2:ffff::9", "2001:db8:1:2::/64"),
+        ("::ffff:203.0.113.7", "203.0.113.7"),
+    ],
+)
+def test_beta_waitlist_client_key_buckets_ipv6_by_its_64(host, bucket):
+    from app.core.rate_limit import waitlist_client_key
+
+    assert waitlist_client_key(_request(host)) == bucket
+
+
+def _limit_group(endpoint: str, key_func):
+    from app.core.rate_limit import limiter
+
+    groups = [
+        g
+        for g in limiter._dynamic_route_limits.get(f"app.api.waitlist.{endpoint}", [])
+        if g.key_function is key_func
+    ]
+    assert len(groups) == 1, (
+        f"{endpoint}: expected one limit keyed by {key_func.__name__}, found {len(groups)}"
+    )
+    return groups[0]
+
+
+def _windows(group) -> dict[int, int]:
+    return {item.limit.get_expiry(): item.limit.amount for item in group}
+
+
+def _assert_no_looser(windows: dict[int, int], ceilings: dict[int, int], what: str) -> None:
+    for window, ceiling in ceilings.items():
+        assert window in windows, f"the {window}s window is gone from {what}"
+        assert windows[window] <= ceiling, (
+            f"{what} allows {windows[window]} per {window}s, above {ceiling}"
+        )
+
+
+def test_beta_waitlist_limit_defaults_are_the_reviewed_strings():
+    from app.config import Settings
+
+    for name, value in WAITLIST_LIMIT_DEFAULTS.items():
+        assert Settings.model_fields[name].default == value, f"{name} default changed"
+
+
+def test_beta_waitlist_submit_is_keyed_per_network():
+    from app.core.rate_limit import waitlist_client_key
+
+    _assert_no_looser(
+        _windows(_limit_group("join_waitlist", waitlist_client_key)),
+        WAITLIST_LIMIT_CEILINGS,
+        "POST /api/waitlist (per network)",
+    )
+
+
+def test_beta_waitlist_submit_has_the_global_ceiling():
+    """One bucket for the whole internet bounds what many networks can write."""
+    from app.config import settings
+    from app.core.rate_limit import waitlist_global_key
+
+    group = _limit_group("join_waitlist", waitlist_global_key)
+    _assert_no_looser(_windows(group), WAITLIST_GLOBAL_CEILINGS, "POST /api/waitlist (global)")
+    live = {i.get_expiry(): i.amount for i in parse_many(settings.rate_limit_waitlist_global)}
+    assert _windows(group) == live, "the route does not read rate_limit_waitlist_global"
+    assert waitlist_global_key(_request("203.0.113.7")) == waitlist_global_key(
+        _request("2001:db8::1")
+    ), "the global key must be one constant bucket"
+
+
+def test_beta_waitlist_removal_limit_is_attached_per_network_and_no_looser():
+    from app.config import settings
+    from app.core.rate_limit import limiter, waitlist_client_key
+
+    groups = limiter._dynamic_route_limits.get("app.api.waitlist.request_waitlist_removal", [])
+    assert groups, "POST /api/waitlist/removal-requests has lost its rate limit"
+    assert {g.key_function for g in groups} == {waitlist_client_key}, (
+        "the removal route is keyed per network and by nothing else"
+    )
+    group = _limit_group("request_waitlist_removal", waitlist_client_key)
+    _assert_no_looser(_windows(group), WAITLIST_REMOVAL_CEILINGS, "rate_limit_waitlist_removal")
+    live = {i.get_expiry(): i.amount for i in parse_many(settings.rate_limit_waitlist_removal)}
+    assert _windows(group) == live, "the route does not read rate_limit_waitlist_removal"
+
+
 def test_beta_waitlist_limit_fails_closed():
     from app.core.rate_limit import FAIL_CLOSED_PREFIXES
 
     assert "/api/waitlist".startswith(FAIL_CLOSED_PREFIXES)
+    assert "/api/waitlist/removal-requests".startswith(FAIL_CLOSED_PREFIXES)
     assert not "/api/admin/waitlist".startswith(FAIL_CLOSED_PREFIXES)
 
 
@@ -256,9 +399,12 @@ AMPLIFIERS = frozenset(
 )
 
 
-def test_beta_public_submit_sends_no_mail_enqueues_nothing_and_spends_no_ai():
-    reached = _names(_function(parse(WAITLIST_API), "join_waitlist"))
-    reached |= _names(_function(parse(WAITLIST_SERVICE), "submit"))
+def test_beta_public_waitlist_routes_send_no_mail_enqueue_nothing_and_spend_no_ai():
+    reached = set()
+    for func in ("join_waitlist", "request_waitlist_removal"):
+        reached |= _names(_function(parse(WAITLIST_API), func))
+    for func in ("submit", "request_removal"):
+        reached |= _names(_function(parse(WAITLIST_SERVICE), func))
     hit = sorted(reached & AMPLIFIERS)
     assert not hit, f"the public waitlist submit reaches {hit}"
     imports = {
@@ -373,8 +519,36 @@ def test_floor2_the_leak_detector_sees_a_leak():
 def test_floor2_waitlist_metric_labels_are_closed_sets():
     from app.services import waitlist_service as ws
 
-    for metric in (ws.WAITLIST_SUBMISSIONS, ws.WAITLIST_INVITES, ws.WAITLIST_DELETIONS):
+    for metric in (
+        ws.WAITLIST_SUBMISSIONS,
+        ws.WAITLIST_INVITES,
+        ws.WAITLIST_DELETIONS,
+        ws.WAITLIST_REMOVAL_REQUESTS,
+    ):
         assert set(metric._labelnames) <= {"outcome", "reason"}, metric._labelnames
+
+
+def test_floor2_removal_metric_labels_only_outcome_with_literal_values():
+    """A public route's metric must not carry anything the visitor typed."""
+    from app.services import waitlist_service as ws
+
+    assert ws.WAITLIST_REMOVAL_REQUESTS._labelnames == ("outcome",)
+    assert set(ws.WAITLIST_REMOVAL_OUTCOMES) == {"flagged", "no_change", "honeypot"}
+    calls = [
+        n
+        for n in ast.walk(parse(WAITLIST_SERVICE))
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "labels"
+        and dotted(n.func.value) == "WAITLIST_REMOVAL_REQUESTS"
+    ]
+    assert calls, "the removal metric is never incremented; the pin is stale"
+    for call in calls:
+        assert not call.args, ast.unparse(call)
+        assert [kw.arg for kw in call.keywords] == ["outcome"], ast.unparse(call)
+        value = call.keywords[0].value
+        assert isinstance(value, ast.Constant), f"non-literal label value: {ast.unparse(call)}"
+        assert value.value in ws.WAITLIST_REMOVAL_OUTCOMES, ast.unparse(call)
 
 
 # ── floor 4 ──────────────────────────────────────────────────────────────
@@ -416,6 +590,27 @@ def test_floor4_waitlist_deletes_touch_only_their_own_table_and_no_storage():
         for call in deletes:
             assert [dotted(a) for a in call.args] == ["table"], ast.unparse(call)
         assert tables == {"WaitlistEntry.__table__"}, f"{func.name}: deletes from {tables}"
+
+
+def test_floor4_a_removal_request_deletes_nothing_and_updates_only_its_own_table():
+    """BETA-03b: the public route flags; only an admin or account deletion removes."""
+    func = _function(parse(WAITLIST_SERVICE), "request_removal")
+    called = {
+        n.func.id if isinstance(n.func, ast.Name) else n.func.attr
+        for n in ast.walk(func)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name | ast.Attribute)
+    }
+    assert "delete" not in called, "a public request must never delete"
+    assert "update" in called, "no update found, the pin is stale"
+    tables = {
+        ast.unparse(n.value)
+        for n in ast.walk(func)
+        if isinstance(n, ast.Assign) and any(dotted(t) == "table" for t in n.targets)
+    }
+    assert tables == {"WaitlistEntry.__table__"}, tables
+    for n in ast.walk(func):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "update":
+            assert [dotted(a) for a in n.args] == ["table"], ast.unparse(n)
 
 
 def test_floor4_account_deletion_removes_the_entry_before_the_users_row():
