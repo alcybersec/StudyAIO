@@ -19,13 +19,11 @@ import {
 } from '../lib/schemas'
 
 const OAUTH_ERROR_MESSAGES: Record<string, string> = {
-  oauth_failed: 'Sign-in with your provider failed. Please try again.',
-  // Not a transient failure — the callback deliberately refused to link the
-  // provider to an existing password account. "Please try again" would send
-  // the user round a loop that can never succeed, so this names the cause and
-  // the one action that works.
-  oauth_account_exists:
-    'An account with this email already exists. Sign in with your email and password below instead.',
+  // Deliberately generic: every refusal (provider error, registration closed,
+  // an account that would have to be linked) arrives as this one code, so the
+  // text must not reveal whether an account exists for the address.
+  oauth_failed:
+    "We couldn't sign you in with that provider. Sign in with your password, or join the waitlist / use your invite link.",
   // Emitted by the same callback when the provider will not vouch for the
   // address. Also absent from this map before now, and also unfixable by
   // retrying the provider — so it gets its own message rather than the
@@ -37,7 +35,7 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
 /**
  * Resolve a `?error=` code to a message.
  *
- * The generic fallback is how `oauth_account_exists` and the pending-MFA
+ * The generic fallback is how a refused-link code and the pending-MFA
  * redirect both stayed invisible when PR #81 landed: an unrecognised code was
  * silently absorbed into "please try again". A new server-side code is now
  * loud in development, so the next one is noticed while it is being written
@@ -382,7 +380,7 @@ export function LoginPage() {
       {/* Rendered here, not inside OAuthButtons: that component returns null
           when no providers are configured, which silently swallowed the very
           messages #82 is about. It is also the right place for
-          oauth_account_exists, whose instruction is to use the form below. */}
+          the refusal text, whose instruction is to use the form below. */}
       {oauthError && (
         <p
           role="alert"
