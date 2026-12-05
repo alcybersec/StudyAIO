@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.database import get_session
-from app.core.rate_limit import limiter
+from app.core.rate_limit import limiter, waitlist_client_key, waitlist_global_key
 from app.core.utils import normalize_email
 from app.services import waitlist_service
 from app.services.waitlist_service import (
@@ -72,7 +72,8 @@ class WaitlistAcceptedResponse(BaseModel):
         "address is new, already listed, or the hidden field was filled. Rate limited per IP."
     ),
 )
-@limiter.limit(lambda: settings.rate_limit_waitlist)
+@limiter.limit(lambda: settings.rate_limit_waitlist_global, key_func=waitlist_global_key)
+@limiter.limit(lambda: settings.rate_limit_waitlist, key_func=waitlist_client_key)
 async def join_waitlist(
     request: Request,
     body: WaitlistJoinRequest,
@@ -87,5 +88,47 @@ async def join_waitlist(
         field_of_study=body.field_of_study,
         honeypot=body.website,
     )
+    await session.commit()
+    return dict(WAITLIST_ACCEPTED_BODY)
+
+
+class WaitlistRemovalRequest(BaseModel):
+    """A visitor asking for their waitlist entry to be removed."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    email: Annotated[EmailStr, Field(max_length=WAITLIST_EMAIL_MAX)]
+    website: Annotated[str | None, Field(max_length=_HONEYPOT_MAX)] = None
+
+    @field_validator("email")
+    @classmethod
+    def _normalise_email(cls, value: str) -> str:
+        return normalize_email(value)
+
+    @field_validator("website")
+    @classmethod
+    def _blank_to_none(cls, value: str | None) -> str | None:
+        return value or None
+
+
+@router.post(
+    "/waitlist/removal-requests",
+    response_model=WaitlistAcceptedResponse,
+    status_code=202,
+    summary="Ask to be removed from the waitlist",
+    description=(
+        "Public. Flags the entry for an admin to remove and answers 202 `{status: received}` "
+        "whatever happened, so it never reveals whether an address is listed. Rate limited "
+        "per network."
+    ),
+)
+@limiter.limit(lambda: settings.rate_limit_waitlist_removal, key_func=waitlist_client_key)
+async def request_waitlist_removal(
+    request: Request,
+    body: WaitlistRemovalRequest,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, str]:
+    """Record a removal request and answer the constant body."""
+    await waitlist_service.request_removal(session, email=body.email, honeypot=body.website)
     await session.commit()
     return dict(WAITLIST_ACCEPTED_BODY)

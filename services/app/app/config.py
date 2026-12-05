@@ -130,6 +130,11 @@ class Settings(BaseSettings):
     #: Per IP, on the public waitlist form. Its only brake (no account, no
     #: captcha), so the limiter fails closed on this path.
     rate_limit_waitlist: str = "5/minute;30/hour"
+    #: One bucket for every caller on the submit route: bounds what many networks
+    #: together can write.
+    rate_limit_waitlist_global: str = "200/hour;2000/day"
+    #: Removal requests insert nothing, so only a per-network limit applies.
+    rate_limit_waitlist_removal: str = "3/minute;10/hour"
 
     # OpenAPI
     openapi_enabled: bool = True

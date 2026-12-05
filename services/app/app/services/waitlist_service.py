@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 
 import structlog
 from prometheus_client import Counter, Histogram
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -30,6 +30,7 @@ WAITLIST_STATUSES = ("waiting", "invited")
 WAITLIST_SUBMIT_OUTCOMES = ("created", "duplicate", "honeypot")
 WAITLIST_INVITE_OUTCOMES = ("sent", "not_sent", "already_invited")
 WAITLIST_DELETION_REASONS = ("admin", "account_deletion")
+WAITLIST_REMOVAL_OUTCOMES = ("flagged", "no_change", "honeypot")
 WAITLIST_ACCEPTED_BODY = {"status": "received"}
 WAITLIST_HONEYPOT_FIELD = "website"
 WAITLIST_EMAIL_MAX = 254
@@ -49,6 +50,11 @@ WAITLIST_SUBMIT_SECONDS = Histogram(
 WAITLIST_INVITES = Counter(
     "studyaio_waitlist_invites_total",
     "Admin invites issued from the waitlist, by outcome.",
+    ["outcome"],
+)
+WAITLIST_REMOVAL_REQUESTS = Counter(
+    "studyaio_waitlist_removal_requests_total",
+    "Waitlist removal requests by outcome.",
     ["outcome"],
 )
 WAITLIST_DELETIONS = Counter(
@@ -142,6 +148,7 @@ async def list_entries(
     session: AsyncSession,
     *,
     status: str | None = None,
+    removal_requested: bool | None = None,
     offset: int = 0,
     limit: int = 50,
 ) -> tuple[list[WaitlistEntry], int]:
@@ -150,6 +157,7 @@ async def list_entries(
     Args:
         session: Database session.
         status: Optional status filter.
+        removal_requested: True for flagged entries only, False for unflagged only.
         offset: Rows to skip.
         limit: Page size.
 
@@ -161,6 +169,11 @@ async def list_entries(
     if status is not None:
         listing = listing.where(WaitlistEntry.status == status)
         counting = counting.where(WaitlistEntry.status == status)
+    if removal_requested is not None:
+        flagged = WaitlistEntry.removal_requested_at.is_not(None)
+        condition = flagged if removal_requested else ~flagged
+        listing = listing.where(condition)
+        counting = counting.where(condition)
     listing = (
         listing.order_by(WaitlistEntry.created_at.asc(), WaitlistEntry.id.asc())
         .offset(offset)
@@ -272,3 +285,43 @@ async def delete_by_email(session: AsyncSession, email: str, *, reason: str) -> 
             WAITLIST_DELETIONS.labels(reason="account_deletion").inc(deleted)
         logger.info("waitlist_entry_deleted", reason=reason)
     return deleted
+
+
+async def request_removal(
+    session: AsyncSession,
+    *,
+    email: str,
+    honeypot: str | None = None,
+) -> str:
+    """Flag the entry for ``email`` for removal; an admin acts on the flag.
+
+    One ``UPDATE ... WHERE email = :email AND removal_requested_at IS NULL``. An
+    unknown address writes nothing, and a repeat keeps the first request's time.
+    A non-blank honeypot issues no statement. Does not commit.
+
+    Args:
+        session: Database session.
+        email: The address to flag (normalised here).
+        honeypot: The hidden ``website`` field; non-blank means a bot.
+
+    Returns:
+        ``"flagged"``, ``"no_change"`` or ``"honeypot"``.
+    """
+    outcome = "honeypot"
+    if _blank_to_none(honeypot) is None:
+        table = WaitlistEntry.__table__
+        now = datetime.now(UTC)
+        result = await session.execute(
+            update(table)
+            .where(table.c.email == normalize_email(email), table.c.removal_requested_at.is_(None))
+            .values(removal_requested_at=now, updated_at=now)
+        )
+        outcome = "flagged" if result.rowcount else "no_change"
+    if outcome == "flagged":
+        WAITLIST_REMOVAL_REQUESTS.labels(outcome="flagged").inc()
+    elif outcome == "no_change":
+        WAITLIST_REMOVAL_REQUESTS.labels(outcome="no_change").inc()
+    else:
+        WAITLIST_REMOVAL_REQUESTS.labels(outcome="honeypot").inc()
+    logger.info("waitlist_removal_request", outcome=outcome)
+    return outcome

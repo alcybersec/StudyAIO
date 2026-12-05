@@ -933,6 +933,8 @@ class WaitlistEntryResponse(BaseModel):
     status: str
     invite_id: str | None
     invited_at: datetime | None
+    #: When a visitor first asked to be removed (an admin acts on it), or null.
+    removal_requested_at: datetime | None
     #: When the linked invite was accepted (the person registered).
     invite_accepted_at: datetime | None
     created_at: datetime
@@ -979,6 +981,7 @@ def _waitlist_entry_to_response(
         status=entry.status,
         invite_id=entry.invite_id,
         invited_at=entry.invited_at,
+        removal_requested_at=entry.removal_requested_at,
         invite_accepted_at=linked.accepted_at if linked is not None else None,
         created_at=entry.created_at,
     )
@@ -992,6 +995,7 @@ def _waitlist_entry_to_response(
 )
 async def list_waitlist(
     status: Literal["waiting", "invited"] | None = None,
+    removal_requested: bool | None = None,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
     _admin: User = Depends(require_role("admin")),
@@ -999,7 +1003,7 @@ async def list_waitlist(
 ) -> WaitlistListResponse:
     """List waitlist entries (admin only)."""
     entries, total = await waitlist_service.list_entries(
-        session, status=status, offset=offset, limit=limit
+        session, status=status, removal_requested=removal_requested, offset=offset, limit=limit
     )
     return WaitlistListResponse(
         entries=[_waitlist_entry_to_response(e) for e in entries],
