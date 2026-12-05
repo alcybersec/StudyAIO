@@ -786,6 +786,30 @@ made a rolling 24 h, or the quota moved before it; `_find_in_flight` unscoped; t
 `require_ai_consent` removed (two floor-3 tests); recovery writing an extra column; the
 recovery task name used in `app/api/`.
 
+## BETA: the public surface past the auth proxy (ADR 0008), floors 1, 2, 4
+
+`test_beta_public_surface.py`, BETA-06. BETA-OPS opens `GET /api/auth/config` and `POST /api/waitlist` past
+the auth proxy, with the SPA shell. Every other route stays behind the proxy. The operator path list is in
+`docs/security/threat-model.md` § 5, 2026-12-05.
+
+| Test | Fails when |
+|---|---|
+| `test_beta_every_unauthenticated_route_is_classified_for_the_proxy` | An API route whose dependency tree resolves no caller is in neither `PROXY_BYPASS_ROUTES` nor `BEHIND_PROXY_UNAUTHENTICATED`, or a classified route has gained auth (stale). Independent of the unit guard's `PUBLIC_BY_DESIGN`: an entry there does not open a route here. |
+| `…::test_beta_the_proxy_bypass_is_exactly_two_routes` | The bypass set grows past `GET /api/auth/config` and `POST /api/waitlist`. |
+| `…::test_beta_bypass_routes_return_only_their_pinned_fields[...]` | Either opened route loses its unauthenticated status or its typed response model, or the model's field set changes (a new field reaches the internet). |
+| `…::test_beta_waitlist_submit_resolves_no_caller_and_reads_no_cookie` | The submit reads `request.cookies` or gains a query or cookie parameter. |
+| `…::test_beta_waitlist_limit_keys_on_the_resolved_transport_peer` | The limiter's key is anything but `get_remote_address` (`request.client.host`, as resolved by uvicorn's trusted proxy-header layer). A key that parsed `X-Forwarded-For` itself would let a caller pick its own bucket. |
+| `…::test_beta_waitlist_limit_fails_closed` | `/api/waitlist` leaves `FAIL_CLOSED_PREFIXES`, or the admin waitlist path is caught by it. |
+| `…::test_beta_waitlist_limit_is_attached_and_no_looser_than_the_ruling` | The submit loses its limit, or `rate_limit_waitlist` loses the minute or hour window or exceeds 5/minute or 30/hour. |
+| `…::test_beta_public_submit_sends_no_mail_enqueues_nothing_and_spends_no_ai` | The route or `waitlist_service.submit` names `email_service`, a send, `get_agent`, `get_embedding_provider` or a task enqueue, or the route imports the email or invite service. |
+| `…::test_floor1_only_the_waitlist_service_and_admin_router_touch_waitlist_entries` | A module other than the model, `models/__init__`, `waitlist_service`, `api/admin.py` (and `account_service` naming the table in `GLOBAL_TABLES`) names `WaitlistEntry` or the table, or `account_service` builds its own statement on the model. |
+| `…::test_floor1_admin_waitlist_routes_require_the_admin_role` | A route under `/api/admin/waitlist` resolves no caller or a `require_role` other than `("admin",)`. |
+| `…::test_floor2_no_waitlist_log_call_carries_a_submitted_value` | A log call in `api/waitlist.py`, `waitlist_service.py` or a waitlist function of `api/admin.py` passes `email`, `name`, `institution`, `field_of_study`, `website` or `honeypot` (as a keyword or anywhere in a value), or logs `body`, `entry` or `request` whole. `…::test_floor2_the_leak_detector_sees_a_leak` keeps the detector honest. |
+| `…::test_floor2_waitlist_metric_labels_are_closed_sets` | A waitlist metric gains a label other than `outcome` or `reason` (value sets: `test_floor2_metrics_labels.py`). |
+| `…::test_floor4_a_waitlist_entry_is_not_content` | `WaitlistEntry` enters `CONTENT_MODELS`, which would make account-deletion and admin deletes floor-4 breaches. ADR 0008 § Amendment 9 says an entry is neither an upload nor generated content. |
+| `…::test_floor4_waitlist_deletes_touch_only_their_own_table_and_no_storage` | `waitlist_service` imports storage, `os`, `shutil`, `pathlib` or a model other than `WaitlistEntry`, or a delete in `delete_entry`/`delete_by_email` targets anything but `WaitlistEntry.__table__`. |
+| `…::test_floor4_account_deletion_removes_the_entry_before_the_users_row` | `delete_user_account` stops calling `waitlist_service.delete_by_email(..., reason="account_deletion")`, or calls it after deleting the users row its email is read from. Same transaction: the contract test `test_account_deletion_deletes_the_waitlist_entry_in_the_same_transaction`. |
+
 ## Coverage
 
 The floor tier is mostly static: it reads all of `app/**` but executes very little

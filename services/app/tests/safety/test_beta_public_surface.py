@@ -1,0 +1,413 @@
+"""BETA-06: the public surface past the auth proxy, pinned (ADR 0008).
+
+Until BETA every request reached the app through the auth proxy. BETA-OPS opens
+exactly two API routes past it, ``GET /api/auth/config`` and
+``POST /api/waitlist``, plus the SPA shell. Everything else stays behind the
+proxy. These pins hold the code side of that promise; the operator side is the
+path list in ``docs/security/threat-model.md`` § 5 (2026-12-05, BETA-06).
+
+* **The unauthenticated set is closed.** Every API route whose dependency tree
+  resolves no caller is classified here, as either opened past the proxy or
+  kept behind it. A new unauthenticated route fails this file until ``safety``
+  classifies it, whatever the unit guard's allowlist says.
+* **What the opened routes can return.** Their response models are pinned field
+  by field, so nothing new reaches the internet by a schema edit.
+* **The waitlist brake.** Keyed on the transport peer that uvicorn's
+  proxy-header layer resolved (never a header the app reads itself), fails
+  closed, and no looser than ``5/minute;30/hour``.
+* **No amplification.** The public submit sends no mail, enqueues no task and
+  makes no AI call.
+* **Floor 1.** Only the waitlist service and the admin router touch
+  ``WaitlistEntry``; the public route returns no row.
+* **Floor 2.** No log call in the waitlist code paths carries a submitted value.
+* **Floor 4.** A waitlist entry is not content. Its deletes touch only its own
+  table and no storage, and account deletion removes it before the users row.
+"""
+
+from __future__ import annotations
+
+import ast
+
+import pytest
+from limits import parse_many
+from slowapi.util import get_remote_address
+
+from tests._routes import api_routes
+from tests.safety._source import APP_ROOT, app_modules, dotted, parse, rel
+from tests.safety.test_floor1_tenant_isolation import _requires_user
+
+#: API routes BETA-OPS opens past the auth proxy. Each is unauthenticated by
+#: design and returns no row of any table.
+PROXY_BYPASS_ROUTES: dict[str, str] = {
+    "GET /api/auth/config": (
+        "the SPA needs it before anything renders: without it the client falls back to "
+        "self-hosted and shows the app shell; returns instance flags only"
+    ),
+    "POST /api/waitlist": "ADR 0008: the waitlist form; answers one constant 202",
+}
+
+#: Unauthenticated routes that stay behind the proxy at BETA. Opening any of them
+#: to the internet is a separate decision and a separate safety review.
+BEHIND_PROXY_UNAUTHENTICATED: dict[str, str] = {
+    "GET /health": "probe; nothing outside needs it",
+    "GET /health/live": "probe",
+    "GET /health/ready": "probe; reports DB and Redis up or down",
+    "POST /api/auth/login": "the login funnel stays behind the proxy at BETA",
+    "POST /api/auth/register": "the login funnel stays behind the proxy at BETA",
+    "POST /api/auth/logout": "the login funnel stays behind the proxy at BETA",
+    "POST /api/auth/refresh": "the login funnel stays behind the proxy at BETA",
+    "POST /api/auth/forgot-password": "sends mail on a public trigger if opened",
+    "POST /api/auth/reset-password": "the login funnel stays behind the proxy at BETA",
+    "POST /api/auth/verify-email": "the login funnel stays behind the proxy at BETA",
+    "GET /api/auth/oauth/{provider}": "the login funnel stays behind the proxy at BETA",
+    "GET /api/auth/oauth/{provider}/callback": "the login funnel stays behind the proxy",
+    "POST /api/auth/oauth/mfa": "the login funnel stays behind the proxy at BETA",
+    "GET /api/auth/demo-login": "mints a session; never public",
+    "POST /api/billing/webhook": "third-party webhook; its own exposure, not BETA's",
+    "POST /api/calendar/webhook": "third-party webhook; its own exposure, not BETA's",
+    "POST /api/notifications/telegram/webhook": "third-party webhook; not BETA's",
+    "GET /api/notifications/push/vapid-key": "public key, but only the app needs it",
+}
+
+#: Fields each opened route may return. A new field reaches the internet.
+BYPASS_RESPONSE_FIELDS: dict[str, frozenset[str]] = {
+    "GET /api/auth/config": frozenset(
+        {
+            "self_hosted",
+            "registration_enabled",
+            "oauth_providers",
+            "demo_enabled",
+            "registration_mode",
+            "invite_required",
+        }
+    ),
+    "POST /api/waitlist": frozenset({"status"}),
+}
+
+#: ADR 0008 § 3 and § Amendment 10: a setting may get stricter, never looser.
+WAITLIST_LIMIT_CEILINGS = {60: 5, 3600: 30}
+
+#: Names whose value is something a visitor typed (or the honeypot).
+SUBMITTED = frozenset({"email", "name", "institution", "field_of_study", "website", "honeypot"})
+#: Objects that hold submitted values; logging one whole is a leak.
+SUBMITTED_HOLDERS = frozenset({"body", "entry", "request"})
+LOG_METHODS = frozenset(
+    {"debug", "info", "warning", "warn", "error", "exception", "critical", "msg", "log"}
+)
+
+WAITLIST_API = APP_ROOT / "api" / "waitlist.py"
+WAITLIST_SERVICE = APP_ROOT / "services" / "waitlist_service.py"
+ADMIN_API = APP_ROOT / "api" / "admin.py"
+ACCOUNT_SERVICE = APP_ROOT / "services" / "account_service.py"
+
+
+def _app():
+    from app.main import app
+
+    return app
+
+
+def _unauthenticated() -> dict[str, object]:
+    out = {}
+    for route in api_routes(_app()):
+        if _requires_user(route):
+            continue
+        for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
+            out[f"{method} {route.path}"] = route
+    return out
+
+
+def _function(tree: ast.Module, name: str) -> ast.AsyncFunctionDef | ast.FunctionDef:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name:
+            return node
+    raise AssertionError(f"{name} not found")
+
+
+def _names(node: ast.AST) -> set[str]:
+    """Every identifier and attribute name under ``node``."""
+    out: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            out.add(sub.id)
+        elif isinstance(sub, ast.Attribute):
+            out.add(sub.attr)
+    return out
+
+
+# ── the unauthenticated set ───────────────────────────────────────────────
+
+
+def test_beta_every_unauthenticated_route_is_classified_for_the_proxy():
+    found = set(_unauthenticated())
+    known = set(PROXY_BYPASS_ROUTES) | set(BEHIND_PROXY_UNAUTHENTICATED)
+    new = sorted(found - known)
+    assert not new, (
+        "Unauthenticated route(s) nobody has classified against the auth proxy:\n  "
+        + "\n  ".join(new)
+        + "\nAt BETA the app faces the internet for the first time. Add auth, or classify "
+        "the route in tests/safety/test_beta_public_surface.py (safety review)."
+    )
+    stale = sorted(known - found)
+    assert not stale, f"classified routes no longer unauthenticated, unlist them: {stale}"
+
+
+def test_beta_the_proxy_bypass_is_exactly_two_routes():
+    assert set(PROXY_BYPASS_ROUTES) == {"GET /api/auth/config", "POST /api/waitlist"}
+    assert not set(PROXY_BYPASS_ROUTES) & set(BEHIND_PROXY_UNAUTHENTICATED)
+
+
+@pytest.mark.parametrize("key", sorted(BYPASS_RESPONSE_FIELDS))
+def test_beta_bypass_routes_return_only_their_pinned_fields(key):
+    route = _unauthenticated().get(key)
+    assert route is not None, f"{key} must stay unauthenticated (the landing page needs it)"
+    model = route.response_model
+    assert model is not None, f"{key}: an untyped response could return anything"
+    assert frozenset(model.model_fields) == BYPASS_RESPONSE_FIELDS[key], (
+        f"{key}: the fields reaching the internet changed; safety reviews the new set"
+    )
+
+
+def test_beta_waitlist_submit_resolves_no_caller_and_reads_no_cookie():
+    route = _unauthenticated()["POST /api/waitlist"]
+    names = _names(_function(parse(WAITLIST_API), "join_waitlist"))
+    assert "cookies" not in names, "the public route must not read a session cookie"
+    params = {p.name for p in route.dependant.query_params + route.dependant.cookie_params}
+    assert not params, f"POST /api/waitlist takes no query or cookie input: {params}"
+
+
+# ── the brake ────────────────────────────────────────────────────────────
+
+
+def test_beta_waitlist_limit_keys_on_the_resolved_transport_peer():
+    """The key is ``request.client.host``, never a header the app parses.
+
+    Uvicorn's proxy-header layer rewrites ``request.client`` from
+    ``X-Forwarded-For`` only for peers in ``FORWARDED_ALLOW_IPS``. A key func
+    that read the header itself would let any caller pick its own bucket.
+    """
+    from app.core.rate_limit import limiter
+
+    assert limiter._key_func is get_remote_address
+
+
+def test_beta_waitlist_limit_fails_closed():
+    from app.core.rate_limit import FAIL_CLOSED_PREFIXES
+
+    assert "/api/waitlist".startswith(FAIL_CLOSED_PREFIXES)
+    assert not "/api/admin/waitlist".startswith(FAIL_CLOSED_PREFIXES)
+
+
+def test_beta_waitlist_limit_is_attached_and_no_looser_than_the_ruling():
+    from app.config import settings
+    from app.core.rate_limit import limiter
+
+    attached = limiter._dynamic_route_limits.get("app.api.waitlist.join_waitlist", [])
+    assert attached, "POST /api/waitlist has lost its rate limit"
+    limits = {item.get_expiry(): item.amount for item in parse_many(settings.rate_limit_waitlist)}
+    for window, ceiling in WAITLIST_LIMIT_CEILINGS.items():
+        assert window in limits, f"the {window}s window is gone from rate_limit_waitlist"
+        assert limits[window] <= ceiling, (
+            f"rate_limit_waitlist allows {limits[window]} per {window}s, above {ceiling}"
+        )
+
+
+# ── no amplification ─────────────────────────────────────────────────────
+
+#: A public trigger must not fan out into mail, queued work or AI spend.
+AMPLIFIERS = frozenset(
+    {
+        "email_service",
+        "send_invite",
+        "send_email",
+        "get_agent",
+        "get_embedding_provider",
+        "delay",
+        "apply_async",
+        "send_task",
+    }
+)
+
+
+def test_beta_public_submit_sends_no_mail_enqueues_nothing_and_spends_no_ai():
+    reached = _names(_function(parse(WAITLIST_API), "join_waitlist"))
+    reached |= _names(_function(parse(WAITLIST_SERVICE), "submit"))
+    hit = sorted(reached & AMPLIFIERS)
+    assert not hit, f"the public waitlist submit reaches {hit}"
+    imports = {
+        alias.name
+        for node in ast.walk(parse(WAITLIST_API))
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert not imports & {"email_service", "invite_service"}, imports
+
+
+# ── floor 1 ──────────────────────────────────────────────────────────────
+
+WAITLIST_ENTRY_MODULES = frozenset(
+    {
+        "app/models/waitlist_entry.py",
+        "app/models/__init__.py",
+        "app/services/waitlist_service.py",
+        "app/api/admin.py",
+    }
+)
+
+
+def test_floor1_only_the_waitlist_service_and_admin_router_touch_waitlist_entries():
+    users = set()
+    for path in app_modules():
+        source = path.read_text(encoding="utf-8")
+        if "WaitlistEntry" in source or "waitlist_entries" in source:
+            tree = parse(path)
+            if "WaitlistEntry" in _names(tree) or any(
+                isinstance(n, ast.Constant) and n.value == "waitlist_entries"
+                for n in ast.walk(tree)
+            ):
+                users.add(rel(path))
+    # account_service names the table in GLOBAL_TABLES and deletes through the
+    # service; it never builds its own statement on the model.
+    extra = users - WAITLIST_ENTRY_MODULES - {"app/services/account_service.py"}
+    assert not extra, f"WaitlistEntry reached from outside its admin scope: {sorted(extra)}"
+    account = _names(parse(ACCOUNT_SERVICE))
+    assert "WaitlistEntry" not in account
+
+
+def test_floor1_admin_waitlist_routes_require_the_admin_role():
+    from app.api.deps import get_current_user
+
+    for route in api_routes(_app()):
+        if not route.path.startswith("/api/admin/waitlist"):
+            continue
+        stack, calls = [route.dependant], []
+        while stack:
+            dep = stack.pop()
+            calls.append(dep.call)
+            stack.extend(dep.dependencies)
+        assert get_current_user in calls, f"{route.path} resolves no caller"
+        closures = [c for c in calls if getattr(c, "__qualname__", "").startswith("require_role.")]
+        roles = {
+            cell.cell_contents
+            for c in closures
+            for cell in (c.__closure__ or ())
+            if isinstance(cell.cell_contents, tuple)
+        }
+        assert roles == {("admin",)}, f"{route.path}: roles {roles}"
+
+
+# ── floor 2 ──────────────────────────────────────────────────────────────
+
+
+def _log_leaks(func: ast.AST) -> list[str]:
+    leaks = []
+    for node in ast.walk(func):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        if node.func.attr not in LOG_METHODS or "log" not in dotted(node.func.value):
+            continue
+        for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+            whole = isinstance(arg, ast.Name) and arg.id in SUBMITTED_HOLDERS
+            if whole or _names(arg) & SUBMITTED:
+                leaks.append(ast.unparse(node))
+        for kw in node.keywords:
+            if kw.arg in SUBMITTED:
+                leaks.append(ast.unparse(node))
+    return leaks
+
+
+def _waitlist_functions() -> list[tuple[str, ast.AST]]:
+    out = []
+    for path in (WAITLIST_API, WAITLIST_SERVICE):
+        out.append((rel(path), parse(path)))
+    for node in ast.walk(parse(ADMIN_API)):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and "waitlist" in node.name:
+            out.append((f"app/api/admin.py:{node.name}", node))
+    return out
+
+
+def test_floor2_no_waitlist_log_call_carries_a_submitted_value():
+    leaks = [
+        f"{where}: {leak}" for where, tree in _waitlist_functions() for leak in _log_leaks(tree)
+    ]
+    assert not leaks, "log calls carrying a visitor's input:\n" + "\n".join(leaks)
+
+
+def test_floor2_the_leak_detector_sees_a_leak():
+    tree = ast.parse(
+        "logger.info('x', email=e)\n"
+        "log.warning('y', who=entry.email)\n"
+        "logger.error('z', payload=body)\n"
+        "logger.info('ok', entry_id=entry.id, outcome=outcome)"
+    )
+    assert len(_log_leaks(tree)) == 3
+
+
+def test_floor2_waitlist_metric_labels_are_closed_sets():
+    from app.services import waitlist_service as ws
+
+    for metric in (ws.WAITLIST_SUBMISSIONS, ws.WAITLIST_INVITES, ws.WAITLIST_DELETIONS):
+        assert set(metric._labelnames) <= {"outcome", "reason"}, metric._labelnames
+
+
+# ── floor 4 ──────────────────────────────────────────────────────────────
+
+
+def test_floor4_a_waitlist_entry_is_not_content():
+    """ADR 0008 § Amendment 9: an entry is neither an upload nor generated content."""
+    from tests.safety.test_floor4_user_data_never_lost import CONTENT_MODELS
+
+    assert "WaitlistEntry" not in CONTENT_MODELS
+
+
+def test_floor4_waitlist_deletes_touch_only_their_own_table_and_no_storage():
+    tree = parse(WAITLIST_SERVICE)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+            imported |= {f"{node.module}.{a.name}" for a in node.names}
+    banned = {m for m in imported if m.startswith(("app.core.storage", "os", "shutil", "pathlib"))}
+    assert not banned, f"waitlist_service reaches storage or the filesystem: {banned}"
+    models = {m for m in imported if m.startswith("app.models.")}
+    assert models <= {"app.models.waitlist_entry", "app.models.waitlist_entry.WaitlistEntry"}
+
+    for func in (_function(tree, "delete_entry"), _function(tree, "delete_by_email")):
+        tables = {
+            ast.unparse(n.value)
+            for n in ast.walk(func)
+            if isinstance(n, ast.Assign) and any(dotted(t) == "table" for t in n.targets)
+        }
+        deletes = [
+            n
+            for n in ast.walk(func)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "delete"
+        ]
+        assert deletes, f"{func.name}: no delete found, the pin is stale"
+        for call in deletes:
+            assert [dotted(a) for a in call.args] == ["table"], ast.unparse(call)
+        assert tables == {"WaitlistEntry.__table__"}, f"{func.name}: deletes from {tables}"
+
+
+def test_floor4_account_deletion_removes_the_entry_before_the_users_row():
+    func = _function(parse(ACCOUNT_SERVICE), "delete_user_account")
+    waitlist_line = users_line = None
+    for node in ast.walk(func):
+        if isinstance(node, ast.Call):
+            if dotted(node.func) == "waitlist_service.delete_by_email":
+                waitlist_line = node.lineno
+                kwargs = {kw.arg: kw.value for kw in node.keywords}
+                assert isinstance(kwargs.get("reason"), ast.Constant)
+                assert kwargs["reason"].value == "account_deletion"
+            elif (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "delete"
+                and node.args
+                and dotted(node.args[0]) == "User.__table__"
+            ):
+                users_line = node.lineno
+    assert waitlist_line is not None, "account deletion no longer erases the waitlist entry"
+    assert users_line is not None
+    assert waitlist_line < users_line, "the entry's email is read from the users row first"
