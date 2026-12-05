@@ -27,10 +27,16 @@ const API_URL = process.env.E2E_API_URL || 'http://localhost:8000'
  *
  * Rate limit: POST /api/waitlist is 5/minute per client address and every spec
  * shares one. The only specs that call it are the single submit/duplicate test
- * (2 calls); the admin specs seed rows in the database instead.
+ * (2 calls) and the removal-form spec (1 real call to its own, separately
+ * limited route); the 429 specs stub the response. The admin specs seed rows in the database instead.
  */
 
 type Mode = 'open' | 'invite'
+
+// The page carries two forms with an "Email (required)" field (join and
+// remove), so locators are scoped to the form they mean.
+const waitlistForm = (page: Page) => page.getByRole('form', { name: 'Open-beta waitlist' })
+const waitlistEmail = (page: Page) => waitlistForm(page).getByLabel('Email (required)')
 
 function config(mode: Mode) {
   return {
@@ -84,7 +90,7 @@ test.describe('Landing page, closed beta', () => {
 
     await page.getByRole('button', { name: 'Join the open-beta waitlist' }).click()
 
-    const email = page.getByLabel('Email (required)')
+    const email = waitlistEmail(page)
     await expect(email).toBeFocused()
     await expect(email).toBeInViewport()
 
@@ -98,7 +104,7 @@ test.describe('Landing page, closed beta', () => {
       if (r.method() === 'POST' && r.url().includes('/api/waitlist')) sent += 1
     })
 
-    const email = page.getByLabel('Email (required)')
+    const email = waitlistEmail(page)
     await page.getByRole('button', { name: 'Join the waitlist' }).click()
     await expect(page.getByText('Enter your email address.')).toBeVisible()
 
@@ -132,7 +138,7 @@ test.describe('Landing page, closed beta', () => {
     expect(await honeypot.evaluate((el) => el.closest('[aria-hidden="true"]') !== null)).toBe(true)
 
     // Tab through the whole form: focus never lands on it.
-    await page.getByLabel('Email (required)').focus()
+    await waitlistEmail(page).focus()
     for (let i = 0; i < 6; i += 1) {
       await page.keyboard.press('Tab')
       expect(await page.evaluate(() => (document.activeElement as HTMLInputElement | null)?.name)).not.toBe(
@@ -152,8 +158,8 @@ test.describe('Landing page, closed beta', () => {
       page.waitForResponse((r) => r.url().endsWith('/api/waitlist') && r.request().method() === 'POST')
 
     // First submission, with the optional fields filled in.
-    await page.getByLabel('Email (required)').fill(email)
-    await page.getByLabel('Name (optional)').fill('First Writer')
+    await waitlistEmail(page).fill(email)
+    await waitlistForm(page).getByLabel('Name (optional)').fill('First Writer')
     const first = accepted()
     await page.getByRole('button', { name: 'Join the waitlist' }).click()
     const firstResponse = await first
@@ -163,9 +169,9 @@ test.describe('Landing page, closed beta', () => {
 
     // Same address again from a fresh page load (a repeat visitor).
     await page.reload()
-    await expect(page.getByLabel('Email (required)')).toBeVisible()
-    await page.getByLabel('Email (required)').fill(email)
-    await page.getByLabel('Name (optional)').fill('Someone Else')
+    await expect(waitlistEmail(page)).toBeVisible()
+    await waitlistEmail(page).fill(email)
+    await waitlistForm(page).getByLabel('Name (optional)').fill('Someone Else')
     const second = accepted()
     await page.getByRole('button', { name: 'Join the waitlist' }).click()
     const secondResponse = await second
@@ -188,6 +194,99 @@ test.describe('Landing page, closed beta', () => {
     await page.goto('/upload')
     await expect(page).toHaveURL(/\/login/, { timeout: 10_000 })
     await expect(page.getByText('Closed beta', { exact: true })).toHaveCount(0)
+    await closeSession(context)
+  })
+
+  test('the privacy note names what is stored and points to the removal form', async ({ browser }) => {
+    const { context, page } = await landing(browser, 'invite')
+
+    await expect(page.getByText(/The waitlist stores only what you enter here\./)).toBeVisible()
+    await expect(page.getByText(/IP address and the time of your request/)).toBeVisible()
+    await expect(page.getByText(/To have your entry removed, use the form below\./)).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Remove me from the waitlist' })).toBeVisible()
+
+    await closeSession(context)
+  })
+
+  test('a 429 on the waitlist form shows the rate-limit sentence and keeps the form', async ({
+    browser,
+  }) => {
+    const { context, page } = await landing(browser, 'invite')
+    await page.route('**/api/waitlist', (route) =>
+      route.request().method() === 'POST'
+        ? route.fulfill({ status: 429, json: { detail: 'Too many requests' } })
+        : route.continue(),
+    )
+
+    await waitlistEmail(page).fill(testEmail())
+    await page.getByRole('button', { name: 'Join the waitlist' }).click()
+    await expect(
+      page.getByText("We're getting a lot of requests right now. Please try again later."),
+    ).toBeVisible()
+    await expect(page.getByText("You're on the list")).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Join the waitlist' })).toBeVisible()
+
+    await closeSession(context)
+  })
+
+  test('the removal form flags a listed entry and answers the same for an unknown address', async ({
+    browser,
+  }) => {
+    const listed = testEmail()
+    const unknown = testEmail()
+    seedDb('waitlist', listed)
+    const { context, page } = await landing(browser, 'invite')
+    const form = page.getByRole('form', { name: 'Remove me from the waitlist' })
+    const sent = () =>
+      page.waitForResponse(
+        (r) => r.url().endsWith('/api/waitlist/removal-requests') && r.request().method() === 'POST',
+      )
+
+    // A bad address is caught in the browser.
+    await form.getByLabel('Email (required)').fill('nope')
+    await form.getByRole('button', { name: 'Request removal' }).click()
+    await expect(form.getByText('Enter a valid email address.')).toBeVisible()
+
+    await form.getByLabel('Email (required)').fill(listed)
+    const first = sent()
+    await form.getByRole('button', { name: 'Request removal' }).click()
+    const firstResponse = await first
+    expect(firstResponse.status()).toBe(202)
+    expect(await firstResponse.json()).toEqual({ status: 'received' })
+    const confirmation = page.getByText('If that address is on the waitlist, it will be removed.')
+    await expect(confirmation).toBeVisible()
+    const firstText = await confirmation.innerText()
+
+    // An address nobody listed gets the identical answer.
+    await page.reload()
+    const form2 = page.getByRole('form', { name: 'Remove me from the waitlist' })
+    await form2.getByLabel('Email (required)').fill(unknown)
+    const second = sent()
+    await form2.getByRole('button', { name: 'Request removal' }).click()
+    const secondResponse = await second
+    expect(secondResponse.status()).toBe(202)
+    expect(await secondResponse.json()).toEqual({ status: 'received' })
+    await expect(page.getByText('If that address is on the waitlist, it will be removed.')).toBeVisible()
+    expect(await page.getByText('If that address is on the waitlist, it will be removed.').innerText()).toBe(
+      firstText,
+    )
+
+    await closeSession(context)
+  })
+
+  test('a 429 on the removal form shows the rate-limit sentence', async ({ browser }) => {
+    const { context, page } = await landing(browser, 'invite')
+    await page.route('**/api/waitlist/removal-requests', (route) =>
+      route.fulfill({ status: 429, json: { detail: 'Too many requests' } }),
+    )
+    const form = page.getByRole('form', { name: 'Remove me from the waitlist' })
+    await form.getByLabel('Email (required)').fill(testEmail())
+    await form.getByRole('button', { name: 'Request removal' }).click()
+    await expect(
+      page.getByText("We're getting a lot of requests right now. Please try again later."),
+    ).toBeVisible()
+    await expect(page.getByText('If that address is on the waitlist, it will be removed.')).toHaveCount(0)
+
     await closeSession(context)
   })
 
@@ -298,6 +397,42 @@ test.describe('Admin waitlist panel', () => {
     await page.getByRole('dialog').getByRole('button', { name: 'Delete entry' }).click()
     expect((await del).status()).toBe(204)
     await expect(page.getByRole('cell', { name: email, exact: true })).toHaveCount(0)
+
+    await closeSession(context)
+  })
+
+  test('the removal filter narrows the list to flagged entries and back', async ({ browser }) => {
+    const flagged = testEmail()
+    const plain = testEmail()
+    seedDb('waitlist', flagged, '--removal-requested')
+    seedDb('waitlist', plain)
+    const { context, page } = await adminPage(browser)
+    const cell = (email: string) => page.getByRole('cell', { name: email, exact: true })
+    await expect(cell(flagged)).toBeVisible({ timeout: 10_000 })
+
+    // The flagged row carries the badge; the plain one does not.
+    await expect(page.getByRole('row').filter({ hasText: flagged }).getByText(/^Removal requested /)).toBeVisible()
+    await expect(page.getByRole('row').filter({ hasText: plain }).getByText(/^Removal requested /)).toHaveCount(0)
+
+    const filtered = (flag: string) =>
+      page.waitForResponse(
+        (r) =>
+          /\/api\/admin\/waitlist\?/.test(r.url()) && r.url().includes(`removal_requested=${flag}`),
+      )
+
+    let response = filtered('true')
+    await page.getByLabel('Removal filter').click()
+    await page.getByRole('menuitemradio', { name: 'Removal requested' }).click()
+    expect((await response).status()).toBe(200)
+    await expect(cell(flagged)).toBeVisible()
+    await expect(cell(plain)).toHaveCount(0)
+
+    response = filtered('false')
+    await page.getByLabel('Removal filter').click()
+    await page.getByRole('menuitemradio', { name: 'No removal request' }).click()
+    expect((await response).status()).toBe(200)
+    await expect(cell(plain)).toBeVisible()
+    await expect(cell(flagged)).toHaveCount(0)
 
     await closeSession(context)
   })
