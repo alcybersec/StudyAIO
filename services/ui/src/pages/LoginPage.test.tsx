@@ -271,17 +271,6 @@ describe('LoginPage OAuth error codes (#82)', () => {
     vi.resetAllMocks()
   })
 
-  it('tells a refused link to use its password instead of retrying', async () => {
-    setup('/login?error=oauth_account_exists')
-
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent(/account with this email already exists/i)
-    expect(alert).toHaveTextContent(/password/i)
-    // The generic fallback tells the user to do the one thing that can never
-    // work, which is the whole complaint in #82.
-    expect(alert).not.toHaveTextContent(/try again/i)
-  })
-
   it('explains an unverified provider email rather than falling through', async () => {
     setup('/login?error=oauth_email_unverified')
 
@@ -293,7 +282,27 @@ describe('LoginPage OAuth error codes (#82)', () => {
   it('still shows the generic message for a genuinely transient failure', async () => {
     setup('/login?error=oauth_failed')
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(/provider failed/i)
+    expect(await screen.findByRole('alert')).toHaveTextContent(/couldn't sign you in with that provider/i)
+  })
+
+  it('gives a refusal a generic message that does not reveal whether an account exists', async () => {
+    setup('/login?error=oauth_failed')
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(/password/i)
+    expect(alert).toHaveTextContent(/waitlist/i)
+    expect(alert).toHaveTextContent(/invite link/i)
+    expect(alert).not.toHaveTextContent(/already exists/i)
+    expect(alert).not.toHaveTextContent(/try again/i)
+  })
+
+  it('no longer special-cases the retired oauth_account_exists code', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    setup('/login?error=oauth_account_exists')
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).not.toHaveTextContent(/already exists/i)
+    warn.mockRestore()
   })
 
   it('surfaces an unrecognised code in development instead of absorbing it', async () => {
@@ -309,7 +318,7 @@ describe('LoginPage OAuth error codes (#82)', () => {
   it('shows the OAuth error even with no providers configured', async () => {
     // OAuthButtons renders nothing when the provider list is empty, which used
     // to take the error message down with it.
-    setup('/login?error=oauth_account_exists')
+    setup('/login?error=oauth_failed')
 
     expect(screen.queryByRole('button', { name: /continue with/i })).not.toBeInTheDocument()
     expect(await screen.findByRole('alert')).toBeInTheDocument()
