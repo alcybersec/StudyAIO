@@ -255,11 +255,20 @@ async def delete_by_email(session: AsyncSession, email: str, *, reason: str) -> 
 
     Returns:
         The number of rows deleted.
+
+    Raises:
+        ValueError: If ``reason`` is not in `WAITLIST_DELETION_REASONS`.
     """
+    if reason not in WAITLIST_DELETION_REASONS:
+        raise ValueError(f"unknown waitlist deletion reason: {reason!r}")
     table = WaitlistEntry.__table__
     result = await session.execute(delete(table).where(table.c.email == normalize_email(email)))
     deleted = int(result.rowcount or 0)
     if deleted:
-        WAITLIST_DELETIONS.labels(reason=reason).inc(deleted)
+        # Literal label values at every call site, as the floor-2 label guard requires.
+        if reason == "admin":
+            WAITLIST_DELETIONS.labels(reason="admin").inc(deleted)
+        else:
+            WAITLIST_DELETIONS.labels(reason="account_deletion").inc(deleted)
         logger.info("waitlist_entry_deleted", reason=reason)
     return deleted
