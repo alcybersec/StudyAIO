@@ -64,7 +64,14 @@ HEADING = "### api.waitlist v1"
 MODEL_HEADING = "### models.waitlist-entries v1"
 SERVICE_PATH = PACKAGE_ROOT / "services" / "waitlist_service.py"
 VERSIONS_DIR = APP_ROOT / "alembic" / "versions"
-FUNCTIONS = ("submit", "list_entries", "invite_entry", "delete_entry", "delete_by_email")
+FUNCTIONS = (
+    "submit",
+    "list_entries",
+    "invite_entry",
+    "delete_entry",
+    "delete_by_email",
+    "request_removal",
+)
 DATACLASSES = ("WaitlistInvite",)
 
 PUBLIC_PATH = "/api/waitlist"
@@ -76,12 +83,16 @@ EXPECTED_ROUTES = {
     ("GET", ADMIN_LIST_PATH),
     ("POST", ADMIN_INVITE_PATH),
     ("DELETE", ADMIN_ENTRY_PATH),
+    ("POST", "/api/waitlist/removal-requests"),
 }
+REMOVAL_PATH = "/api/waitlist/removal-requests"
 
 ACCEPTED = {"status": "received"}
 #: Headers that differ on every response whatever the outcome; anything else must not.
 PER_REQUEST_HEADERS = frozenset({"date", "x-request-id"})
 RATE_LIMIT_DEFAULT = "5/minute;30/hour"
+RATE_LIMIT_GLOBAL_DEFAULT = "200/hour;2000/day"
+RATE_LIMIT_REMOVAL_DEFAULT = "3/minute;10/hour"
 EMAIL = "Visitor.One@Example.COM"
 EMAIL_NORMALISED = "visitor.one@example.com"
 NAME = "Ada Visitor"
@@ -99,6 +110,7 @@ ENTRY_FIELDS = {
     "invite_id",
     "invited_at",
     "invite_accepted_at",
+    "removal_requested_at",
     "created_at",
 }
 
@@ -572,6 +584,7 @@ def _entry(status: str = "waiting", invite_id: str | None = None) -> SimpleNames
         status=status,
         invite_id=invite_id,
         invited_at=None,
+        removal_requested_at=None,
         invite=None,
         created_at=datetime(2026, 12, 1, tzinfo=UTC),
         updated_at=datetime(2026, 12, 1, tzinfo=UTC),
@@ -691,6 +704,7 @@ async def test_admin_list_shape_and_defaults(admin_client, service):
     assert body["entries"][0]["invite_accepted_at"] is not None
     kwargs = mock.await_args.kwargs
     assert kwargs.get("status") is None and kwargs.get("offset") == 0 and kwargs.get("limit") == 50
+    assert kwargs.get("removal_requested") is None
 
 
 async def test_admin_list_passes_filters(admin_client, service):
@@ -886,6 +900,9 @@ def test_metrics_are_defined_as_contracted(service):
     deletions = by_name.get("studyaio_waitlist_deletions")
     assert deletions is not None and deletions._type == "counter"
     assert tuple(deletions._labelnames) == ("reason",)
+    removals = by_name.get("studyaio_waitlist_removal_requests")
+    assert removals is not None and removals._type == "counter"
+    assert tuple(removals._labelnames) == ("outcome",)
 
 
 # --- 7. the table --------------------------------------------------------------------------
@@ -944,6 +961,7 @@ def test_columns_are_exactly_the_contracted_ones(table):
         "status",
         "invite_id",
         "invited_at",
+        "removal_requested_at",
         "created_at",
         "updated_at",
     }, "no user_id, no client address, nothing beyond the entry"
@@ -1165,3 +1183,324 @@ def test_waitlist_entry_is_not_floor4_content():
     from tests.safety.test_floor4_user_data_never_lost import CONTENT_MODELS
 
     assert "WaitlistEntry" not in CONTENT_MODELS
+
+
+# --- 9. removal requests (BETA-01b) --------------------------------------------------------
+
+
+def test_removal_route_is_public(app_routes):
+    route = app_routes.get(("POST", REMOVAL_PATH))
+    assert route is not None, f"POST {REMOVAL_PATH} not served yet"
+    assert not (_dependency_calls(route) & _identity_dependencies()), (
+        f"POST {REMOVAL_PATH} must resolve no caller: it is reachable past the auth proxy"
+    )
+
+
+async def test_removal_request_answers_one_constant(async_client, service):
+    answers = []
+    for outcome, extra in (
+        ("flagged", {}),
+        ("no_change", {}),
+        ("honeypot", {"website": "x.example"}),
+    ):
+        with patch.object(service, "request_removal", new=AsyncMock(return_value=outcome)):
+            answers.append(await async_client.post(REMOVAL_PATH, json={"email": EMAIL, **extra}))
+    for response in answers:
+        assert response.status_code == 202, response.text
+        assert response.json() == ACCEPTED
+    first = answers[0]
+    for other in answers[1:]:
+        assert other.content == first.content, "the body varies by outcome (enumeration)"
+        varying = {
+            h
+            for h in set(first.headers) | set(other.headers)
+            if h not in PER_REQUEST_HEADERS and first.headers.get(h) != other.headers.get(h)
+        }
+        assert not varying, f"headers vary by outcome (enumeration): {sorted(varying)}"
+
+
+async def test_removal_request_is_handed_normalised_values(async_client, service):
+    mock = AsyncMock(return_value="no_change")
+    with patch.object(service, "request_removal", new=mock):
+        response = await async_client.post(
+            REMOVAL_PATH, json={"email": f"  {EMAIL} ", "website": "  "}
+        )
+    assert response.status_code == 202, response.text
+    kwargs = mock.await_args.kwargs
+    assert kwargs.get("email") == EMAIL_NORMALISED
+    assert kwargs.get("honeypot") is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({}, id="email-missing"),
+        pytest.param({"email": "not-an-email"}, id="email-malformed"),
+        pytest.param({"email": "a@" + ("b" * 50 + ".") * 5 + "com"}, id="email-over-254"),
+        pytest.param({"email": EMAIL, "website": "w" * 201}, id="honeypot-201"),
+        pytest.param({"email": EMAIL, "name": NAME}, id="unknown-field"),
+    ],
+)
+async def test_removal_request_invalid_is_422(async_client, service, body):
+    mock = AsyncMock()
+    with patch.object(service, "request_removal", new=mock):
+        response = await async_client.post(REMOVAL_PATH, json=body)
+    assert response.status_code == 422, response.text
+    mock.assert_not_awaited()
+
+
+async def test_removal_request_per_network_limit(async_client, service):
+    with patch.object(service, "request_removal", new=AsyncMock(return_value="no_change")):
+        statuses = [
+            (await async_client.post(REMOVAL_PATH, json={"email": f"r{i}@example.com"})).status_code
+            for i in range(3)
+        ]
+        over = await async_client.post(REMOVAL_PATH, json={"email": "r3@example.com"})
+    assert statuses == [202] * 3, statuses
+    assert over.status_code == 429, over.text
+
+
+def _update_session(rowcount: int):
+    statements: list[object] = []
+
+    async def execute(stmt, *_a, **_k):
+        statements.append(stmt)
+        result = MagicMock()
+        result.rowcount = rowcount
+        return result
+
+    session = AsyncMock()
+    session.add = MagicMock()
+    session.execute = AsyncMock(side_effect=execute)
+    return session, statements
+
+
+@pytest.mark.parametrize(("rowcount", "outcome"), [(1, "flagged"), (0, "no_change")])
+async def test_request_removal_is_one_flag_only_update(service, rowcount, outcome):
+    from sqlalchemy.sql.dml import Delete
+
+    session, statements = _update_session(rowcount)
+    label = {"outcome": outcome}
+    before = _sample("studyaio_waitlist_removal_requests_total", label)
+    got = await service.request_removal(session, email=f" {EMAIL} ")
+    assert got == outcome
+    assert len(statements) == 1, f"expected one statement, got {len(statements)}"
+    (stmt,) = statements
+    assert isinstance(stmt, Update), "a removal request flags; it never inserts or deletes"
+    assert not isinstance(stmt, (Insert, Delete))
+    assert stmt.table.name == "waitlist_entries"
+    sql, params = _sql(stmt)
+    assert "removal_requested_at" in sql.split("WHERE", 1)[0], sql
+    where = sql.split("WHERE", 1)[1]
+    assert "waitlist_entries.email" in where and EMAIL_NORMALISED in params, sql
+    assert "removal_requested_at IS NULL" in where, "the first request's time must be kept"
+    assert "status" not in sql.split("WHERE", 1)[0], "a flag must not change the status"
+    session.add.assert_not_called()
+    session.commit.assert_not_awaited()
+    assert _sample("studyaio_waitlist_removal_requests_total", label) == before + 1
+
+
+async def test_request_removal_honeypot_touches_nothing(service):
+    session, statements = _update_session(1)
+    before = _sample("studyaio_waitlist_removal_requests_total", {"outcome": "honeypot"})
+    got = await service.request_removal(session, email=EMAIL, honeypot="https://spam.example")
+    assert got == "honeypot"
+    assert not statements
+    assert (
+        _sample("studyaio_waitlist_removal_requests_total", {"outcome": "honeypot"}) == before + 1
+    )
+
+
+async def test_admin_list_filters_on_removal_requested(admin_client, service):
+    mock = AsyncMock(return_value=([], 0))
+    with patch.object(service, "list_entries", new=mock):
+        response = await admin_client.get(ADMIN_LIST_PATH, params={"removal_requested": "true"})
+    assert response.status_code == 200, response.text
+    assert mock.await_args.kwargs.get("removal_requested") is True
+
+
+async def test_list_entries_removal_filter_in_sql(service):
+    session, statements, _gets = _recording_session(entry=None)
+    await service.list_entries(session, removal_requested=True)
+    sqls = [_sql(s)[0] for s in statements]
+    assert sqls and all("removal_requested_at IS NOT NULL" in q for q in sqls), sqls
+    session, statements, _gets = _recording_session(entry=None)
+    await service.list_entries(session, removal_requested=False)
+    sqls = [_sql(s)[0] for s in statements]
+    assert sqls and all("removal_requested_at IS NULL" in q for q in sqls), sqls
+
+
+def test_removal_requested_at_column(table):
+    col = table.c.get("removal_requested_at")
+    assert col is not None, "waitlist_entries.removal_requested_at missing (`data`)"
+    assert isinstance(col.type, DateTime) and col.type.timezone is True
+    assert col.nullable is True
+    by_name = {idx.name: [c.name for c in idx.columns] for idx in table.indexes}
+    assert by_name.get("ix_waitlist_entries_removal_requested_at") == ["removal_requested_at"]
+
+
+def test_revision_adds_removal_requested_at_in_place():
+    revision = Path(VERSIONS_DIR) / "e5a7c9b1d3f4_add_waitlist_entries.py"
+    assert revision.is_file(), "revision e5a7c9b1d3f4 is the one to amend (not on main yet)"
+    text = revision.read_text(encoding="utf-8")
+    assert "removal_requested_at" in text
+    assert "ix_waitlist_entries_removal_requested_at" in text
+
+
+# --- 10. spam brakes (BETA-01b) -----------------------------------------------------------
+
+
+class _Req(dict):
+    """The minimum of a Starlette request ``get_remote_address`` reads."""
+
+    def __init__(self, host: str | None, headers: dict[str, str] | None = None) -> None:
+        super().__init__(type="http", path=PUBLIC_PATH, headers=[])
+        self.client = SimpleNamespace(host=host) if host is not None else None
+        self.headers = headers or {}
+
+
+@pytest.fixture(scope="module")
+def client_key():
+    from app.core import rate_limit
+
+    found = getattr(rate_limit, "waitlist_client_key", None)
+    assert found is not None, "app.core.rate_limit.waitlist_client_key missing (`backend`)"
+    return found
+
+
+@pytest.mark.parametrize(
+    ("host", "key"),
+    [
+        ("203.0.113.9", "203.0.113.9"),
+        ("2001:db8:abcd:12:1:2:3:4", "2001:db8:abcd:12::/64"),
+        ("2001:db8:abcd:12::99", "2001:db8:abcd:12::/64"),
+        ("2001:db8:abcd:13::1", "2001:db8:abcd:13::/64"),
+        ("::ffff:203.0.113.9", "203.0.113.9"),
+        ("fe80::1%eth0", "fe80::/64"),
+        ("testclient", "testclient"),
+    ],
+)
+def test_client_key_examples(client_key, host, key):
+    assert client_key(_Req(host)) == key
+
+
+def test_client_key_reads_no_forwarding_header(client_key):
+    forged = {
+        "x-forwarded-for": "198.51.100.7",
+        "forwarded": "for=198.51.100.7",
+        "x-real-ip": "198.51.100.7",
+    }
+    assert client_key(_Req("203.0.113.9", forged)) == "203.0.113.9"
+
+
+def test_global_key_is_a_constant():
+    from app.core import rate_limit
+
+    assert getattr(rate_limit, "WAITLIST_GLOBAL_KEY", None) == "waitlist:global"
+    key = getattr(rate_limit, "waitlist_global_key", None)
+    assert key is not None, "app.core.rate_limit.waitlist_global_key missing (`backend`)"
+    assert key(_Req("203.0.113.9")) == key(_Req("2001:db8::1")) == "waitlist:global"
+
+
+def test_default_key_for_other_routes_is_unchanged():
+    from slowapi.util import get_remote_address
+
+    from app.core.rate_limit import limiter
+
+    assert limiter._key_func is get_remote_address
+
+
+def test_spam_setting_defaults():
+    from app.config import Settings
+
+    fields = Settings.model_fields
+    assert "rate_limit_waitlist_global" in fields, "settings.rate_limit_waitlist_global missing"
+    assert fields["rate_limit_waitlist_global"].default == RATE_LIMIT_GLOBAL_DEFAULT
+    assert "rate_limit_waitlist_removal" in fields, "settings.rate_limit_waitlist_removal missing"
+    assert fields["rate_limit_waitlist_removal"].default == RATE_LIMIT_REMOVAL_DEFAULT
+    assert fields["rate_limit_waitlist"].default == RATE_LIMIT_DEFAULT
+
+
+def test_removal_path_fails_closed():
+    from app.core.rate_limit import FAIL_CLOSED_PREFIXES
+
+    assert REMOVAL_PATH.startswith(FAIL_CLOSED_PREFIXES)
+
+
+@pytest.fixture
+async def client_from(mock_session):
+    """Factory: an ASGI client whose transport reports a given client address."""
+    import httpx
+
+    from app.core.database import get_session
+    from app.core.rate_limit import limiter
+    from app.main import app
+
+    async def override_session():
+        yield mock_session
+
+    app.dependency_overrides[get_session] = override_session
+    limiter.reset()
+    opened: list[httpx.AsyncClient] = []
+
+    def _make(host: str) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=(host, 40000)),
+            base_url="http://test",
+        )
+        opened.append(client)
+        return client
+
+    yield _make
+    for client in opened:
+        await client.aclose()
+    limiter.reset()
+    app.dependency_overrides.clear()
+
+
+async def test_global_ceiling_is_shared_by_every_client(client_from, service, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "rate_limit_waitlist_global", "2/hour", raising=False)
+    hosts = ("203.0.113.1", "198.51.100.2", "2001:db8:1::1")
+    with patch.object(service, "submit", new=AsyncMock(return_value="created")):
+        statuses = [
+            (
+                await client_from(h).post(PUBLIC_PATH, json={"email": f"g{i}@example.com"})
+            ).status_code
+            for i, h in enumerate(hosts)
+        ]
+    assert statuses == [202, 202, 429], f"the global ceiling did not trip: {statuses}"
+
+
+async def test_one_ipv6_slash64_is_one_bucket(client_from, service, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "rate_limit_waitlist", "2/minute")
+    with patch.object(service, "submit", new=AsyncMock(return_value="created")):
+        a = await client_from("2001:db8:abcd:12::1").post(
+            PUBLIC_PATH, json={"email": "a@example.com"}
+        )
+        b = await client_from("2001:db8:abcd:12::2").post(
+            PUBLIC_PATH, json={"email": "b@example.com"}
+        )
+        c = await client_from("2001:db8:abcd:12:ffff::3").post(
+            PUBLIC_PATH, json={"email": "c@example.com"}
+        )
+        d = await client_from("2001:db8:abcd:13::1").post(
+            PUBLIC_PATH, json={"email": "d@example.com"}
+        )
+    assert (a.status_code, b.status_code) == (202, 202)
+    assert c.status_code == 429, "a second address in the same /64 got its own bucket"
+    assert d.status_code == 202, "a different /64 must have its own bucket"
+
+
+async def test_removal_route_keys_on_the_slash64(client_from, service, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "rate_limit_waitlist_removal", "1/minute", raising=False)
+    with patch.object(service, "request_removal", new=AsyncMock(return_value="no_change")):
+        a = await client_from("2001:db8:abcd:12::1").post(REMOVAL_PATH, json={"email": EMAIL})
+        b = await client_from("2001:db8:abcd:12::2").post(REMOVAL_PATH, json={"email": EMAIL})
+    assert a.status_code == 202, a.text
+    assert b.status_code == 429, "the removal route does not key on the /64"

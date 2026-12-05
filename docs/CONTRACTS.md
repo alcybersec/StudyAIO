@@ -1126,6 +1126,7 @@ and writes named here).
 | `GET` | `/api/admin/waitlist` | `require_role("admin")` | `status`, `offset`, `limit` | `200` `WaitlistListResponse`; `422` |
 | `POST` | `/api/admin/waitlist/{entry_id}/invite` | `require_role("admin")` | `WaitlistInviteRequest` | `201` `WaitlistInviteResponse`; `400`; `404`; `409`; `422` |
 | `DELETE` | `/api/admin/waitlist/{entry_id}` | `require_role("admin")` | none | `204` (empty body); `404` |
+| `POST` | `/api/waitlist/removal-requests` | none (public) | `WaitlistRemovalRequest` | `202` `{"status": "received"}`; `422`; `429`; `503` |
 
 Nothing else is served under `/api/waitlist` or `/api/admin/waitlist`. Account deletion also removes
 an entry (below, and `models.waitlist-entries v1`, Retention).
@@ -1167,13 +1168,50 @@ and the SPA's static assets.
 - **Validation errors** are FastAPI's standard `422` `{"detail": [{"loc", "msg", "type", …}]}`:
   missing or malformed `email`, a field over its maximum, an unknown field. Validation looks at the
   request alone, never at stored rows, so a `422` says nothing about who is listed.
-- **Rate limit, per IP.** `@limiter.limit(lambda: settings.rate_limit_waitlist)` on the route, with
-  `settings.rate_limit_waitlist: str = "5/minute;30/hour"` (env `RATE_LIMIT_WAITLIST`), keyed on
-  `request.client.host` like every other limit (`slowapi.util.get_remote_address`, the address the
-  access log records). Every attempt that reaches the handler counts, whatever its outcome. Over
-  the limit the answer is `429` with the app-wide slowapi body
-  `{"error": "Rate limit exceeded: <limit>"}` and no `Retry-After` (the limiter's headers are off
-  app-wide; the page says "try again in a minute").
+- **Rate limit, per client network.** `@limiter.limit(lambda: settings.rate_limit_waitlist,
+  key_func=waitlist_client_key)` on the route, with
+  `settings.rate_limit_waitlist: str = "5/minute;30/hour"` (env `RATE_LIMIT_WAITLIST`). The key is
+  `waitlist_client_key` (below): the address for IPv4, the /64 for IPv6. Every attempt that reaches
+  the handler counts, whatever its outcome. Over the limit the answer is `429` with the app-wide
+  slowapi body `{"error": "Rate limit exceeded: <limit>"}` and no `Retry-After` (the limiter's
+  headers are off app-wide; the page says "try again in a minute").
+- **Global ceiling (`safety` BETA-06 A2(b), user decision 2026-12-05).** A second limit on the same
+  route, `@limiter.limit(lambda: settings.rate_limit_waitlist_global,
+  key_func=waitlist_global_key)`, with `settings.rate_limit_waitlist_global: str =
+  "200/hour;2000/day"` (env `RATE_LIMIT_WAITLIST_GLOBAL`) and `waitlist_global_key(request) ->
+  WAITLIST_GLOBAL_KEY`, the constant `"waitlist:global"`, so every caller on the internet shares one
+  bucket. It counts the same attempts as the per-network limit (valid requests that reach the
+  handler; a `422` is not counted). Why these values: a closed beta announced to a few courses
+  expects tens of sign-ups a day, and a busy launch hour stays well under 200. The cap bounds what a
+  botnet with many /64s can write to at most 2,000 rows a day, every one of which an admin can delete.
+  The cost is availability: a flood that spends the cap also turns real visitors away until the
+  window moves. That is accepted, because the waitlist is not critical and nothing is lost (the
+  visitor retries later). When it trips, the visitor gets the same `429`
+  `{"error": "Rate limit exceeded: 200 per 1 hour"}` as for the per-network limit. The page does not
+  tell the two apart: for any `429` it says "We're getting a lot of requests right now. Please try
+  again later." Both settings are strings in `limits` syntax and may only be tightened by
+  configuration without a contract change.
+- **`waitlist_client_key(request: Request) -> str`** (in `app/core/rate_limit.py`; `safety` A2(c)).
+  The per-network key for both public waitlist routes, and for no other route; the limiter's
+  default `key_func` stays `get_remote_address`. Exact behaviour:
+  1. `host = get_remote_address(request)`, i.e. `request.client.host` as uvicorn's proxy-header
+     layer resolved it. The function reads no header itself (no `X-Forwarded-For`, no `Forwarded`,
+     no `X-Real-IP`).
+  2. A zone suffix is dropped: `host = host.split("%", 1)[0]`.
+  3. Parse with `ipaddress.ip_address(host)`. On `ValueError`, return the host string unchanged
+     (in-process test clients report names such as `testclient`).
+  4. IPv4: return `str(addr)`, the address unchanged.
+  5. IPv6 with `addr.ipv4_mapped` set (`::ffff:a.b.c.d`): return `str(addr.ipv4_mapped)`, so a
+     mapped client shares the bucket of its IPv4 address.
+  6. Any other IPv6: return `str(ipaddress.IPv6Network((addr, 64), strict=False))`, the
+     compressed network with its prefix, e.g. `2001:db8:abcd:12::/64`. Every address in one /64
+     shares one bucket.
+
+  Examples: `203.0.113.9` → `203.0.113.9`; `2001:db8:abcd:12:1:2:3:4` and `2001:db8:abcd:12::99`
+  → `2001:db8:abcd:12::/64`; `2001:db8:abcd:13::1` → `2001:db8:abcd:13::/64`;
+  `::ffff:203.0.113.9` → `203.0.113.9`; `fe80::1%eth0` → `fe80::/64`; `testclient` →
+  `testclient`. The access log keeps recording the full `client_ip`; only the limiter key is
+  widened.
 - **Limiter store unreachable: fail closed.** `FAIL_CLOSED_PREFIXES` in `app/core/rate_limit.py`
   becomes `("/api/auth/", "/api/waitlist")`, so an outage answers `503`
   `{"detail": "Service temporarily unavailable. Please retry shortly."}` with `Retry-After: 5`
@@ -1184,12 +1222,63 @@ and the SPA's static assets.
   flood write without bound for as long as the store is down. Failing closed costs a visitor a
   retry of a non-critical form a few seconds later. `/api/auth/` already makes the same trade for
   the same reason. `/api/admin/waitlist` does not match the prefix and keeps the fail-open default.
+  `/api/waitlist/removal-requests` matches the prefix, and the global ceiling is checked by the
+  same limiter, so every waitlist limit fails closed with no new code.
 - **Logging.** One structlog event per submission, `waitlist_submission`, with `outcome` only. No
   log line in the route or the service carries the email, name, institution, field of study or
   honeypot value, on any path, errors included; the access log keeps its usual method, path,
   status and client address, never the body. `redact_emails` stays as defence in depth, not as the
   mechanism. The client address is **not** stored in the table.
+- **What is kept beyond the form (`safety` A3; for the page's privacy line).** The table stores
+  only the form fields, the status, the invite link and the timestamps above. Separately,
+  `AccessLogMiddleware` logs every request's method, path, status, duration, time and client
+  address (`client_ip`), and the auth proxy in front logs the same for the requests it passes. No
+  retention period for these logs is documented for the self-hosted deployment, so the page must
+  not promise one: it says the server and proxy logs record the IP address and time of each
+  request, to prevent abuse. Suggested copy: "The waitlist stores only what you enter here. Our
+  server and proxy logs also record your IP address and the time of your request, to prevent
+  abuse." If the operator later documents a log retention period, the copy may name it.
 
+**`POST /api/waitlist/removal-requests`** (user decision 2026-12-05: a form in the app instead of a
+contact address). A visitor asks for their entry to be removed. The route never deletes anything
+and never says whether the address is listed: it records a request an admin acts on with the
+existing `DELETE /api/admin/waitlist/{entry_id}`.
+
+- Body `WaitlistRemovalRequest`, `model_config = ConfigDict(str_strip_whitespace=True,
+  extra="forbid")`: `email: EmailStr` (max 254 after trim, normalised with `normalize_email`) and
+  the honeypot `website: str | None` (max 200; blank becomes `None`). Anything else is `422`.
+- Every valid request gets `202` with exactly `{"status": "received"}` (the same constant as the
+  submit), whatever happened: entry flagged, already flagged, no such entry, or honeypot. No
+  header varies by outcome.
+- The route calls `waitlist_service.request_removal(session, email=…, honeypot=…)` for every valid
+  request, then commits. The service issues **one** statement: `UPDATE waitlist_entries SET
+  removal_requested_at = now(), updated_at = now() WHERE email = :email AND removal_requested_at
+  IS NULL`. An unknown address therefore writes nothing: no row, no table, no log line holds the
+  address of someone who is not on the list. The first request's time is kept; a repeat changes
+  nothing. A non-blank honeypot issues no statement. Outcomes: `flagged` (one row updated),
+  `no_change` (none: unknown address or already flagged, deliberately not told apart, so the
+  service does not even learn which), `honeypot`.
+- Rate limit: `@limiter.limit(lambda: settings.rate_limit_waitlist_removal,
+  key_func=waitlist_client_key)`, `settings.rate_limit_waitlist_removal: str = "3/minute;10/hour"`
+  (env `RATE_LIMIT_WAITLIST_REMOVAL`), tighter than the submit because a person needs it once.
+  It is not under the global ceiling: it inserts nothing, so it cannot grow the table, and it is
+  bounded per network. The `429` and `503` (fail closed, same prefix) are as for the submit.
+- **Griefing is accepted.** Anyone who knows an address can flag its entry. Nothing is deleted
+  without an admin acting, and the admin sees the flag next to the entry, so a false flag costs at
+  most an admin's look. A flag does not change the entry's status, block its invite, or reach the
+  visitor. There is no route to clear a flag; an admin who judges a flag false simply leaves the
+  entry. The flag goes when the entry goes.
+- Logging: one event `waitlist_removal_request` with `outcome` only; no address, on any path.
+- **The landing page** shows a small "Remove me from the waitlist" section below the form (a
+  disclosure or a short second form, not a `mailto:` link and not an email address). It has an
+  email field and the same hidden `website` honeypot, posts to this route, and on `202` shows one
+  fixed message whatever the outcome: "If that address is on the waitlist, it will be removed."
+  On `429` and `503` it shows the same messages as the submit form.
+- `safety`: this is a third route past the auth proxy. It must be classified in
+  `tests/safety/test_beta_public_surface.py` (`PROXY_BYPASS_ROUTES`, its response fields
+  `{"status"}`, the limit and key pins) and added to the BETA-OPS path list (exact path, `POST`
+  only) before the operator opens it. `backend` adds it to `PUBLIC_BY_DESIGN` in the unit authn
+  guard.
 **Metrics** (defined in `app/services/waitlist_service.py`, default registry, exported on
 `/metrics`; label values are exactly the listed literals, never an address or an id):
 
@@ -1199,9 +1288,11 @@ and the SPA's static assets.
 | `studyaio_waitlist_submit_seconds` | Histogram | none | once per `submit` call, wall time of the call |
 | `studyaio_waitlist_invites_total` | Counter | `outcome` ∈ `WAITLIST_INVITE_OUTCOMES` | once per admin invite that reaches the service (`404` and `422` are not counted) |
 | `studyaio_waitlist_deletions_total` | Counter | `reason` ∈ `WAITLIST_DELETION_REASONS` | by the number of rows deleted, inside `delete_entry` (`admin`) and `delete_by_email` (`account_deletion`); a delete that matches nothing does not count |
+| `studyaio_waitlist_removal_requests_total` | Counter | `outcome` ∈ `WAITLIST_REMOVAL_OUTCOMES` | once per `request_removal` call |
 
 **`GET /api/admin/waitlist`.** Query `status: Literal["waiting", "invited"] | None = None`,
-`offset: int = 0` (`ge=0`), `limit: int = 50` (`ge=1, le=100`); anything else is `422`. Ordered
+`removal_requested: bool | None = None` (`true`: only flagged entries, `removal_requested_at IS NOT
+NULL`; `false`: only unflagged; absent: all), `offset: int = 0` (`ge=0`), `limit: int = 50` (`ge=1, le=100`); anything else is `422`. Ordered
 oldest first, `created_at ASC, id ASC`: a queue is served in arrival order. Response
 `WaitlistListResponse = {entries: list[WaitlistEntryResponse], total: int, offset: int, limit: int}`,
 where `total` counts every row matching the filter. `WaitlistEntryResponse` is exactly:
@@ -1217,6 +1308,7 @@ where `total` counts every row matching the filter. `WaitlistEntryResponse` is e
 | `invite_id` | `str \| None` | FK to `invite_codes.id` |
 | `invited_at` | `datetime \| None` | |
 | `invite_accepted_at` | `datetime \| None` | `invite_codes.accepted_at` of the linked invite (the person registered) |
+| `removal_requested_at` | `datetime \| None` | when a removal was first requested for this address, or `null` |
 | `created_at` | `datetime` | |
 
 Admins see the email and name; nobody else does, and no other route returns a waitlist row.
@@ -1282,6 +1374,7 @@ WAITLIST_STATUSES = ("waiting", "invited")
 WAITLIST_SUBMIT_OUTCOMES = ("created", "duplicate", "honeypot")
 WAITLIST_INVITE_OUTCOMES = ("sent", "not_sent", "already_invited")
 WAITLIST_DELETION_REASONS = ("admin", "account_deletion")
+WAITLIST_REMOVAL_OUTCOMES = ("flagged", "no_change", "honeypot")
 WAITLIST_ACCEPTED_BODY = {"status": "received"}
 WAITLIST_HONEYPOT_FIELD = "website"
 WAITLIST_EMAIL_MAX = 254
@@ -1311,6 +1404,7 @@ async def list_entries(
     session: AsyncSession,
     *,
     status: str | None = None,
+    removal_requested: bool | None = None,
     offset: int = 0,
     limit: int = 50,
 ) -> tuple[list[WaitlistEntry], int]: ...
@@ -1330,6 +1424,14 @@ async def delete_entry(session: AsyncSession, entry_id: str) -> bool: ...
 
 
 async def delete_by_email(session: AsyncSession, email: str, *, reason: str) -> int: ...
+
+
+async def request_removal(
+    session: AsyncSession,
+    *,
+    email: str,
+    honeypot: str | None = None,
+) -> str: ...
 ```
 
 - `submit` receives the validated values as keywords, `website` passed as `honeypot`; the route
@@ -1357,7 +1459,10 @@ normalisation, the limits, the honeypot, the `429` and log silence; drives the s
 single `ON CONFLICT DO NOTHING` insert, the row lock and the reuse of `create_email_invite`; drives
 the admin routes for the response shapes, the `409`, the `204`/`404` delete and the untouched
 invite; drives `delete_user_account` for the same-transaction delete by the user's email; and pins
-the fail-closed prefix, the config default and the four metrics.
+the fail-closed prefix, the config defaults and the five metrics; drives the removal-request route
+for the constant answer and the service for its single flag-only `UPDATE`; checks
+`waitlist_client_key` against the examples above; and drives the global ceiling and the shared
+/64 bucket through the app.
 
 ### models.waitlist-entries v1
 
@@ -1375,6 +1480,7 @@ tested). Consumers: `backend` (`waitlist_service`, `account_service`), `safety`.
 | `status` | `String(20)` | no | server default `'waiting'`; check constraint `ck_waitlist_entries_status`: `status IN ('waiting', 'invited')` |
 | `invite_id` | `String(36)` | yes | FK `invite_codes.id` `ON DELETE SET NULL`; index `ix_waitlist_entries_invite_id` |
 | `invited_at` | `DateTime(timezone=True)` | yes | set together with `status = 'invited'` |
+| `removal_requested_at` | `DateTime(timezone=True)` | yes | first removal request for this address (`api.waitlist v1`); index `ix_waitlist_entries_removal_requested_at` |
 | `created_at` | `DateTime(timezone=True)` | no | |
 | `updated_at` | `DateTime(timezone=True)` | no | `onupdate` |
 
@@ -1394,6 +1500,10 @@ so it returns no row at all; the only routes that read or change a row are admin
 `safety` adds `waitlist_entries` to `tests/safety/_tenant.py::UNOWNED_TABLES` and `backend` adds it
 to `account_service.GLOBAL_TABLES`, each with a comment naming this entry, or
 `test_floor1_every_table_is_classified` and the account-deletion classifier fail.
+
+`removal_requested_at` is added to revision `e5a7c9b1d3f4` in place (it is not on `main` yet, so
+no second revision): column, index, and the matching `downgrade`. A visitor's removal request sets
+it only on an existing row; nothing is ever inserted for an address that is not listed.
 
 **Retention (user decision, 2026-12-05).** An entry is kept after its invite is sent and after the
 person registers (`invite_accepted_at` is the funnel's record). Exactly two paths delete a row, and
@@ -1454,4 +1564,6 @@ The `Contract` column holds the name from that contract's `###` heading in Curre
 | 2026-12-05 | models.waitlist-entries | v1 | New contract, recorded before implementation: `waitlist_entries`, unique normalised email, `waiting`/`invited`, invite FK `ON DELETE SET NULL`, no `user_id` (unowned, admin-scoped), kept indefinitely pending a user decision on deletion. Contract test written red. | BETA-01 |
 | 2026-12-05 | api.waitlist | v1 | Amended before implementation with the user's answers (ADR 0008 accepted, § Amendment): `DELETE /api/admin/waitlist/{entry_id}` (204/404, any status, invite left to the revoke route), `delete_entry` and `delete_by_email` in the block, `WAITLIST_DELETION_REASONS`, `studyaio_waitlist_deletions_total{reason}`; account deletion deletes the entry with the user's email in the same transaction. Limit unchanged. Contract test extended, red. | BETA-01 |
 | 2026-12-05 | models.waitlist-entries | v1 | Amended before implementation: retention now names the two delete paths (admin, account deletion); floor 4 not engaged (not content). Replaces the TODO. | BETA-01 |
+| 2026-12-05 | api.waitlist | v1 | Amended before release (`task/BETA-landing-waitlist`, not on `main`, so no bump), with the user's decisions after `safety`'s BETA-06 review: public `POST /api/waitlist/removal-requests` (constant 202, flag-only `UPDATE`, `3/minute;10/hour`); global ceiling `200/hour;2000/day` on the submit, keyed `"waitlist:global"`; per-network key `waitlist_client_key` (IPv4 address, IPv6 /64) on both public routes; `removal_requested` filter and field on the admin list; `request_removal` and `WAITLIST_REMOVAL_OUTCOMES`; `studyaio_waitlist_removal_requests_total`; privacy wording facts. Contract test extended, red. | BETA-01b |
+| 2026-12-05 | models.waitlist-entries | v1 | Amended before release: `removal_requested_at` (nullable, indexed), added to revision `e5a7c9b1d3f4` in place. Contract test extended, red. | BETA-01b |
 | 2026-12-05 | core.login-throttle-metrics | v1 | `action="limit"` covers every fail-closed limiter path, now `/api/auth/` and `/api/waitlist`. The code already counts any `FAIL_CLOSED_PREFIXES` path; no interface change. | BETA-01 |
