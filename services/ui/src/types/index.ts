@@ -1605,3 +1605,41 @@ export interface OnboardingStatus {
   checklist: OnboardingChecklist
   visible: boolean
 }
+
+// ── Open-beta waitlist (api.waitlist v1) ──────────────────────────
+
+export interface WaitlistJoinRequest {
+  email: string
+  name?: string | null
+  institution?: string | null
+  field_of_study?: string | null
+  /** Honeypot. Rendered hidden; a person never fills it. */
+  website?: string | null
+}
+
+export interface WaitlistEntry {
+  id: string
+  email: string
+  name: string | null
+  institution: string | null
+  field_of_study: string | null
+  status: 'waiting' | 'invited'
+  invite_id: string | null
+  invited_at: string | null
+  invite_accepted_at: string | null
+  created_at: string
+}
+
+export interface WaitlistList {
+  entries: WaitlistEntry[]
+  total: number
+  offset: number
+  limit: number
+}
+
+export interface WaitlistInviteResult {
+  entry: WaitlistEntry
+  invite: InviteCode
+  invite_url: string
+  email_sent: boolean
+}
