@@ -69,6 +69,20 @@ Public endpoint (no auth required). Returns auth configuration for the frontend.
 `invite_required` is a convenience flag for the sign-up form — it is `true` exactly
 when the mode is `invite`. The gate itself is enforced server-side on
 `POST /api/auth/register`; this endpoint only tells the frontend what to render.
+The public landing page shows "Closed beta" whenever `registration_mode` is not `open`.
+
+### `POST /api/waitlist`
+
+Public endpoint (no auth required). Join the open-beta waitlist (contract `api.waitlist v1`, ADR 0008).
+
+**Body** `{ email: string (≤254), name?: string (≤100), institution?: string (≤200), field_of_study?: string (≤100), website?: string }`
+— unknown fields are rejected; `website` is a honeypot and must be left empty.
+
+**Response** `202` `{ "status": "received" }` — the same for a new email, an email already on the list,
+and a honeypot hit, so the endpoint cannot be used to check who has signed up
+**Response** `422` validation error
+**Response** `429` rate limited (per IP, `RATE_LIMIT_WAITLIST`, default `5/minute;30/hour`)
+**Response** `503` `Retry-After: 5` — the rate limiter's store is unavailable; the endpoint fails closed
 
 ### `GET /api/auth/demo-login`
 
@@ -336,6 +350,30 @@ deleted — the record of who registered with which code is the point.
 
 **Response** `200` `InviteResponse`
 **Response** `404` unknown invite
+
+### `GET /api/admin/waitlist`
+
+List open-beta waitlist entries, oldest first (contract `api.waitlist v1`, ADR 0008).
+
+**Query** `status?: "waiting" | "invited"`, `offset?: int = 0`, `limit?: int = 50` (max 100)
+**Response** `200` `{ entries, total, offset, limit }`
+
+### `POST /api/admin/waitlist/{entry_id}/invite`
+
+Send an email invite to a waitlist entry through the email-invite service and mark it `invited`.
+
+**Response** `201` `{ entry, invite, invite_url, email_sent }` — `email_sent: false` means the invite exists but the email failed; share `invite_url` by hand
+**Response** `400` the invite could not be created
+**Response** `404` unknown entry
+**Response** `409` `{ detail, code: "waitlist_already_invited", invite_id }` — use the invite resend route instead
+
+### `DELETE /api/admin/waitlist/{entry_id}`
+
+Erase a waitlist entry, whatever its status. A linked invite is left alone; revoke it with
+`DELETE /api/admin/invites/{invite_id}`.
+
+**Response** `204`
+**Response** `404` unknown entry
 
 ---
 
