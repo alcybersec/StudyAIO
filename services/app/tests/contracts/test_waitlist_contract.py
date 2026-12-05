@@ -19,8 +19,12 @@ The open-beta waitlist (ADR 0008). Pins:
    submitted values; the invite locks the row, mints through
    ``invite_service.create_email_invite`` and refuses a second invite.
 5. The admin routes: the list and invite response shapes, query bounds, the
+   delete (``204``/``404``, any status, the linked invite untouched), the
    ``409`` body, ``404``, the commit-then-send order of the existing send route.
-6. Fail-closed limiter prefix, the config default, the three metrics.
+6. Fail-closed limiter prefix, the config default, the four metrics.
+8. Account deletion deletes the entry carrying the user's normalised email
+   through ``waitlist_service.delete_by_email(reason="account_deletion")``,
+   before the ``users`` row and without committing (one transaction).
 7. ``waitlist_entries``: columns, unique normalised email, status check,
    invite FK ``ON DELETE SET NULL``, no ``user_id``, classified as unowned.
 
@@ -60,13 +64,19 @@ HEADING = "### api.waitlist v1"
 MODEL_HEADING = "### models.waitlist-entries v1"
 SERVICE_PATH = PACKAGE_ROOT / "services" / "waitlist_service.py"
 VERSIONS_DIR = APP_ROOT / "alembic" / "versions"
-FUNCTIONS = ("submit", "list_entries", "invite_entry")
+FUNCTIONS = ("submit", "list_entries", "invite_entry", "delete_entry", "delete_by_email")
 DATACLASSES = ("WaitlistInvite",)
 
 PUBLIC_PATH = "/api/waitlist"
 ADMIN_LIST_PATH = "/api/admin/waitlist"
 ADMIN_INVITE_PATH = "/api/admin/waitlist/{entry_id}/invite"
-EXPECTED_ROUTES = {("POST", PUBLIC_PATH), ("GET", ADMIN_LIST_PATH), ("POST", ADMIN_INVITE_PATH)}
+ADMIN_ENTRY_PATH = "/api/admin/waitlist/{entry_id}"
+EXPECTED_ROUTES = {
+    ("POST", PUBLIC_PATH),
+    ("GET", ADMIN_LIST_PATH),
+    ("POST", ADMIN_INVITE_PATH),
+    ("DELETE", ADMIN_ENTRY_PATH),
+}
 
 ACCEPTED = {"status": "received"}
 #: Headers that differ on every response whatever the outcome; anything else must not.
@@ -244,7 +254,9 @@ def test_submit_is_public(app_routes):
     )
 
 
-@pytest.mark.parametrize("key", [("GET", ADMIN_LIST_PATH), ("POST", ADMIN_INVITE_PATH)])
+@pytest.mark.parametrize(
+    "key", [("GET", ADMIN_LIST_PATH), ("POST", ADMIN_INVITE_PATH), ("DELETE", ADMIN_ENTRY_PATH)]
+)
 def test_admin_routes_are_admin_only(app_routes, key):
     route = app_routes.get(key)
     assert route is not None, f"{key} not served yet"
@@ -871,6 +883,9 @@ def test_metrics_are_defined_as_contracted(service):
     assert tuple(invites._labelnames) == ("outcome",)
     assert seconds is not None and seconds._type == "histogram"
     assert tuple(seconds._labelnames) == ()
+    deletions = by_name.get("studyaio_waitlist_deletions")
+    assert deletions is not None and deletions._type == "counter"
+    assert tuple(deletions._labelnames) == ("reason",)
 
 
 # --- 7. the table --------------------------------------------------------------------------
@@ -984,3 +999,169 @@ def test_a_revision_creates_and_drops_the_table():
     hits = [t for t in texts if "waitlist_entries" in t]
     assert hits, "no Alembic revision mentions waitlist_entries (`data`, BETA-02)"
     assert any("create_table" in t and "drop_table" in t for t in hits)
+
+
+# --- 5b. deleting an entry ----------------------------------------------------------------
+
+
+def _entry_path(entry_id: str = "entry-0001") -> str:
+    return ADMIN_ENTRY_PATH.replace("{entry_id}", entry_id)
+
+
+async def test_admin_delete_is_204_and_commits(admin_client, service, mock_session):
+    with patch.object(service, "delete_entry", new=AsyncMock(return_value=True)) as delete:
+        response = await admin_client.delete(_entry_path())
+    assert response.status_code == 204, response.text
+    assert response.content == b""
+    args, kwargs = delete.await_args.args, delete.await_args.kwargs
+    entry_id = kwargs.get("entry_id", args[1] if len(args) > 1 else None)
+    assert entry_id == "entry-0001"
+    mock_session.commit.assert_awaited()
+
+
+async def test_admin_delete_unknown_is_404(admin_client, service):
+    with patch.object(service, "delete_entry", new=AsyncMock(return_value=False)):
+        response = await admin_client.delete(_entry_path("missing"))
+    assert response.status_code == 404, response.text
+    assert response.json() == {"detail": "Waitlist entry not found"}
+
+
+class _Rowcount:
+    def __init__(self, n: int) -> None:
+        self.rowcount = n
+
+
+def _delete_session(rowcount: int):
+    statements: list[object] = []
+
+    async def execute(stmt, *_a, **_k):
+        statements.append(stmt)
+        return _Rowcount(rowcount)
+
+    session = AsyncMock()
+    session.execute = AsyncMock(side_effect=execute)
+    return session, statements
+
+
+def _only_waitlist_deletes(statements) -> list[object]:
+    from sqlalchemy.sql.dml import Delete
+
+    deletes = [s for s in statements if isinstance(s, Delete)]
+    assert len(deletes) == 1, f"expected one DELETE, got {len(deletes)} of {len(statements)}"
+    assert deletes[0].table.name == "waitlist_entries", deletes[0].table
+    touched = [s for s in statements if "invite_codes" in _sql(s)[0]]
+    assert not touched, "deleting an entry must leave the linked invite alone"
+    return deletes
+
+
+@pytest.mark.parametrize(("rowcount", "deleted"), [(1, True), (0, False)])
+async def test_delete_entry_is_one_delete_by_id_in_any_status(service, rowcount, deleted):
+    session, statements = _delete_session(rowcount)
+    before = _sample("studyaio_waitlist_deletions_total", {"reason": "admin"})
+    got = await service.delete_entry(session, "entry-0001")
+    assert got is deleted
+    (delete,) = _only_waitlist_deletes(statements)
+    sql, params = _sql(delete)
+    assert "waitlist_entries.id" in sql and "entry-0001" in params, sql
+    assert "status" not in sql, "an invited entry must be deletable too (erasure)"
+    session.commit.assert_not_awaited()
+    after = _sample("studyaio_waitlist_deletions_total", {"reason": "admin"})
+    assert after == before + rowcount
+
+
+@pytest.mark.parametrize("rowcount", [1, 0])
+async def test_delete_by_email_normalises_and_counts(service, rowcount):
+    session, statements = _delete_session(rowcount)
+    label = {"reason": "account_deletion"}
+    before = _sample("studyaio_waitlist_deletions_total", label)
+    got = await service.delete_by_email(session, f"  {EMAIL} ", reason="account_deletion")
+    assert got == rowcount
+    (delete,) = _only_waitlist_deletes(statements)
+    sql, params = _sql(delete)
+    assert "waitlist_entries.email" in sql and EMAIL_NORMALISED in params, sql
+    session.commit.assert_not_awaited()
+    assert _sample("studyaio_waitlist_deletions_total", label) == before + rowcount
+
+
+# --- 8. account deletion ------------------------------------------------------------------
+
+DELETED_USER_ID = "user-wl-0001"
+
+
+async def test_account_deletion_deletes_the_waitlist_entry_in_the_same_transaction(
+    service, monkeypatch
+):
+    from sqlalchemy.sql.dml import Delete
+
+    from app.services import account_service
+
+    order: list[str] = []
+    user = SimpleNamespace(id=DELETED_USER_ID, email=EMAIL)
+
+    class _Result:
+        rowcount = 1
+
+        def scalar_one_or_none(self):
+            return EMAIL
+
+        def scalar(self):
+            return EMAIL
+
+        def scalar_one(self):
+            return EMAIL
+
+        def first(self):
+            return (EMAIL,)
+
+        def one_or_none(self):
+            return (EMAIL,)
+
+        def scalars(self):
+            return SimpleNamespace(first=lambda: user, one_or_none=lambda: user, all=lambda: [user])
+
+    async def execute(stmt, *_a, **_k):
+        if isinstance(stmt, Delete) and stmt.table.name == "users":
+            order.append("delete users")
+        return _Result()
+
+    async def get(*_a, **_k):
+        return user
+
+    session = AsyncMock()
+    session.execute = AsyncMock(side_effect=execute)
+    session.get = AsyncMock(side_effect=get)
+    session.scalar = AsyncMock(return_value=EMAIL)
+
+    async def _delete_by_email(sess, email, *, reason):
+        order.append("delete waitlist")
+        return 1
+
+    monkeypatch.setattr(
+        account_service, "collect_owned_ids", AsyncMock(return_value=MagicMock()), raising=True
+    )
+    monkeypatch.setattr(account_service, "purge_user_storage", AsyncMock(return_value=0))
+    monkeypatch.setattr(account_service, "_unlink_stripe_events", AsyncMock(return_value=0))
+    monkeypatch.setattr(account_service, "_ordered_tables", lambda: [])
+    with patch.object(service, "delete_by_email", new=AsyncMock(side_effect=_delete_by_email)) as d:
+        await account_service.delete_user_account(session, DELETED_USER_ID, storage=MagicMock())
+
+    assert d.await_count == 1, "account deletion did not delete the waitlist entry"
+    args, kwargs = d.await_args.args, d.await_args.kwargs
+    assert args[0] is session, "must run in the account deletion's own session/transaction"
+    email = kwargs.get("email", args[1] if len(args) > 1 else None)
+    assert email is not None and email.strip().lower() == EMAIL_NORMALISED
+    assert kwargs.get("reason") == "account_deletion"
+    assert order.index("delete waitlist") < order.index("delete users"), order
+    session.commit.assert_not_awaited()
+
+
+def test_waitlist_entries_stays_out_of_the_generic_account_loop():
+    from app.services.account_service import GLOBAL_TABLES
+
+    assert "waitlist_entries" in GLOBAL_TABLES, "the explicit delete_by_email is the only path"
+
+
+def test_waitlist_entry_is_not_floor4_content():
+    from tests.safety.test_floor4_user_data_never_lost import CONTENT_MODELS
+
+    assert "WaitlistEntry" not in CONTENT_MODELS
