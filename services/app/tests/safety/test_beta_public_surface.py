@@ -46,20 +46,30 @@ PROXY_BYPASS_ROUTES: dict[str, str] = {
     "POST /api/waitlist": "ADR 0008: the waitlist form; answers one constant 202",
 }
 
+#: BETA-07 "funnel" tier: the unauthenticated half of the sign-up and sign-in
+#: funnel. The user chose to open it (2026-12-05), but it is NOT opened until the
+#: BETA-07 conditions in docs/security/threat-model.md § 5 hold. Pinned here so the
+#: tier cannot grow silently; test_beta07_signup_funnel.py pins what each relies on.
+FUNNEL_ROUTES: dict[str, str] = {
+    "POST /api/auth/login": "password sign-in; per-address limit and per-account throttle",
+    "POST /api/auth/register": "invite-only registration; the invite is redeemed first",
+    "POST /api/auth/logout": "clears this browser's cookies; nothing else",
+    "POST /api/auth/refresh": "authenticates by the refresh cookie; 401 without one",
+    "POST /api/auth/forgot-password": "public mail trigger, existing accounts only",
+    "POST /api/auth/reset-password": "authenticates by the emailed single-use token",
+    "POST /api/auth/verify-email": "authenticates by the emailed single-use token",
+}
+
 #: Unauthenticated routes that stay behind the proxy at BETA. Opening any of them
 #: to the internet is a separate decision and a separate safety review.
 BEHIND_PROXY_UNAUTHENTICATED: dict[str, str] = {
     "GET /health": "probe; nothing outside needs it",
     "GET /health/live": "probe",
     "GET /health/ready": "probe; reports DB and Redis up or down",
-    "POST /api/auth/login": "the login funnel stays behind the proxy at BETA",
-    "POST /api/auth/register": "the login funnel stays behind the proxy at BETA",
-    "POST /api/auth/logout": "the login funnel stays behind the proxy at BETA",
-    "POST /api/auth/refresh": "the login funnel stays behind the proxy at BETA",
-    "POST /api/auth/forgot-password": "sends mail on a public trigger if opened",
-    "POST /api/auth/reset-password": "the login funnel stays behind the proxy at BETA",
-    "POST /api/auth/verify-email": "the login funnel stays behind the proxy at BETA",
-    "GET /api/auth/oauth/{provider}": "the login funnel stays behind the proxy at BETA",
+    "GET /api/auth/oauth/{provider}": (
+        "OAuth creates accounts whatever REGISTRATION_MODE says (BETA-07 finding); closed "
+        "until that is fixed"
+    ),
     "GET /api/auth/oauth/{provider}/callback": "the login funnel stays behind the proxy",
     "POST /api/auth/oauth/mfa": "the login funnel stays behind the proxy at BETA",
     "GET /api/auth/demo-login": "mints a session; never public",
@@ -140,7 +150,7 @@ def _names(node: ast.AST) -> set[str]:
 
 def test_beta_every_unauthenticated_route_is_classified_for_the_proxy():
     found = set(_unauthenticated())
-    known = set(PROXY_BYPASS_ROUTES) | set(BEHIND_PROXY_UNAUTHENTICATED)
+    known = set(PROXY_BYPASS_ROUTES) | set(FUNNEL_ROUTES) | set(BEHIND_PROXY_UNAUTHENTICATED)
     new = sorted(found - known)
     assert not new, (
         "Unauthenticated route(s) nobody has classified against the auth proxy:\n  "
@@ -154,7 +164,24 @@ def test_beta_every_unauthenticated_route_is_classified_for_the_proxy():
 
 def test_beta_the_proxy_bypass_is_exactly_two_routes():
     assert set(PROXY_BYPASS_ROUTES) == {"GET /api/auth/config", "POST /api/waitlist"}
-    assert not set(PROXY_BYPASS_ROUTES) & set(BEHIND_PROXY_UNAUTHENTICATED)
+    tiers = (PROXY_BYPASS_ROUTES, FUNNEL_ROUTES, BEHIND_PROXY_UNAUTHENTICATED)
+    for i, a in enumerate(tiers):
+        for b in tiers[i + 1 :]:
+            assert not set(a) & set(b), set(a) & set(b)
+
+
+def test_beta07_the_funnel_tier_is_exactly_the_reviewed_routes():
+    """Growing the funnel needs a safety review (BETA-07); OAuth and demo stay out."""
+    assert set(FUNNEL_ROUTES) == {
+        "POST /api/auth/login",
+        "POST /api/auth/register",
+        "POST /api/auth/logout",
+        "POST /api/auth/refresh",
+        "POST /api/auth/forgot-password",
+        "POST /api/auth/reset-password",
+        "POST /api/auth/verify-email",
+    }
+    assert not any("oauth" in key or "demo" in key for key in FUNNEL_ROUTES)
 
 
 @pytest.mark.parametrize("key", sorted(BYPASS_RESPONSE_FIELDS))

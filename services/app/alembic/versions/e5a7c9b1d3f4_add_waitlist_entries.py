@@ -38,6 +38,7 @@ def upgrade() -> None:
         ),
         sa.Column("invite_id", sa.String(length=36), nullable=True),
         sa.Column("invited_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("removal_requested_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint("status IN ('waiting', 'invited')", name="ck_waitlist_entries_status"),
@@ -49,9 +50,13 @@ def upgrade() -> None:
     op.create_index(
         "ix_waitlist_entries_status_created_at", "waitlist_entries", ["status", "created_at"]
     )
+    op.create_index(
+        "ix_waitlist_entries_removal_requested_at", "waitlist_entries", ["removal_requested_at"]
+    )
 
 
 def downgrade() -> None:
+    op.drop_index("ix_waitlist_entries_removal_requested_at", table_name="waitlist_entries")
     op.drop_index("ix_waitlist_entries_status_created_at", table_name="waitlist_entries")
     op.drop_index("ix_waitlist_entries_invite_id", table_name="waitlist_entries")
     op.drop_index("ix_waitlist_entries_email", table_name="waitlist_entries")
