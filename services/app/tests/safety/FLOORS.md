@@ -809,6 +809,32 @@ the auth proxy, with the SPA shell. Every other route stays behind the proxy. Th
 | `…::test_floor4_a_waitlist_entry_is_not_content` | `WaitlistEntry` enters `CONTENT_MODELS`, which would make account-deletion and admin deletes floor-4 breaches. ADR 0008 § Amendment 9 says an entry is neither an upload nor generated content. |
 | `…::test_floor4_waitlist_deletes_touch_only_their_own_table_and_no_storage` | `waitlist_service` imports storage, `os`, `shutil`, `pathlib` or a model other than `WaitlistEntry`, or a delete in `delete_entry`/`delete_by_email` targets anything but `WaitlistEntry.__table__`. |
 | `…::test_floor4_account_deletion_removes_the_entry_before_the_users_row` | `delete_user_account` stops calling `waitlist_service.delete_by_email(..., reason="account_deletion")`, or calls it after deleting the users row its email is read from. Same transaction: the contract test `test_account_deletion_deletes_the_waitlist_entry_in_the_same_transaction`. |
+| `…::test_beta07_the_funnel_tier_is_exactly_the_reviewed_routes` | The BETA-07 `FUNNEL_ROUTES` tier (login, register, logout, refresh, forgot, reset, verify-email; **not opened until the BETA-07 conditions hold**) grows, or gains an OAuth or demo route. |
+
+### BETA-07: the sign-up funnel past the auth proxy
+
+`test_beta07_signup_funnel.py`. The checklist and path tiers are in `docs/security/threat-model.md` § 5, 2026-12-05, BETA-07.
+
+| Test | Fails when |
+|---|---|
+| `test_beta07_every_admin_power_lives_under_api_admin` | A route needing the admin role lives outside `/api/admin/`, or a route under it lacks `require_role("admin")`. Proxy rule C4 rests on this. |
+| `…::test_beta07_credential_routes_carry_a_per_address_limit[...]` | Login, register, forgot, reset or resend-verification loses its limit (ceilings: `test_sec10_auth_rate_limit.py`). |
+| `…::test_beta07_token_routes_take_a_256_bit_single_use_token` | Magic-link tokens become shorter than 43 url-safe characters or repeat (`verify-email` has no limit). |
+| `…::test_beta07_auth_cookies_are_httponly_lax_and_secure_from_settings` | An auth cookie drops `HttpOnly`, `SameSite` lax/strict or `secure=settings.cookie_secure`, or a cookie is set outside `app/api/auth.py`. |
+| `…::test_beta07_funnel_refuses_a_cross_site_form_post[...]` | A JSON-body funnel route accepts `text/plain`, form-urlencoded or multipart (login CSRF), touches the database, or sets a cookie for one. |
+| `…::test_beta07_anonymous_me_and_refresh_are_401_and_set_no_cookie` | Anonymous `/me` or `/refresh` answers anything but 401, sets a cookie, or loses `X-Frame-Options: DENY`. |
+| `…::test_beta07_register_redeems_the_bound_invite_before_creating_or_mailing` | `register` stops passing `email=body.email` to `redeem_invite`, or redeems after creating the user or after minting/sending mail, or loses the `closed`/`invite` branches. |
+| `…::test_beta07_an_email_invite_is_redeemable_only_by_its_address` | An email invite is redeemed by another address, or a mismatch spends a use. |
+| `…::test_beta07_login_message_is_the_same_for_unknown_and_wrong_password` | Unknown address, OAuth-only account and wrong password get different messages. |
+| `…::test_beta07_forgot_password_answers_alike_for_unknown_and_known` | Status or body differs by whether the account exists. |
+| `…::test_beta07_spa_shell_keeps_its_security_headers` | nginx loses server-level `X-Frame-Options DENY`, `frame-ancestors 'none'`, `form-action 'self'` or the referrer policy, or `location /` declares an `add_header` (which drops them all for `index.html`). |
+| `…::test_beta07_login_costs_one_password_verify_whatever_the_address` | **Strict xfail, F1 / C1.** Flips when an unknown address costs one verify. |
+| `…::test_beta07_forgot_password_does_not_send_mail_inline` | **Strict xfail, F2 / C2.** Flips when the send leaves the request path. |
+| `…::test_beta07_oauth_sign_up_respects_registration_mode` | **Strict xfail, F3 / C3.** Flips when OAuth sign-up consults `REGISTRATION_MODE`. |
+| `…::test_beta07_admin_role_requires_mfa` | **Strict xfail, F4** (advisory while `/api/admin/*` stays behind the proxy). |
+
+Each strict xfail was confirmed with `--runxfail` to fail on its own assertion (no verify call; the inline
+`await deliver_password_reset`; no `registration_mode`; no `mfa_enabled`), not on an error.
 
 ## Coverage
 
