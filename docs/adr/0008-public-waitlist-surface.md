@@ -124,3 +124,40 @@ On accepting this ADR the user answered its open questions (`docs/decisions.md` 
 
 The interface is `api.waitlist v1` and `models.waitlist-entries v1` in `docs/CONTRACTS.md`,
 amended before implementation (nothing was built against the first text, so no version bump).
+
+## Amendment 2026-12-05 (b)
+
+After `safety`'s BETA-06 review (`docs/security/threat-model.md` § 5, "2026-12-05, BETA-06",
+APPROVE with advisories), the user decided on 2026-12-05 (`docs/decisions.md` § Rulings):
+
+11. **A removal-request form, not a contact address.** Someone with no account needs a way to
+    have their entry erased. Instead of publishing an email address, the landing page carries a
+    small "Remove me from the waitlist" form that posts to a third public route,
+    `POST /api/waitlist/removal-requests`. It answers the same constant `202` as the submit, never
+    deletes, and never reveals whether the address is listed. It sets `removal_requested_at` on
+    the matching entry only (one `UPDATE`; an unknown address writes nothing, so no data about
+    people who are not on the list is stored). An admin sees the flag, can filter on it, and deletes
+    with the existing route. Anyone can flag anyone's entry. That is accepted, because nothing is
+    deleted without an admin acting and a false flag costs only an admin's look. This supersedes
+    Decision 1's "exactly two routes": the public surface is now `GET /api/auth/config`,
+    `POST /api/waitlist` and `POST /api/waitlist/removal-requests`. `safety` classifies the third
+    route and adds it to the BETA-OPS path list before it is opened.
+12. **Tighter spam brakes (`safety` A2(b), (c)).** The submit gets a global ceiling,
+    `200/hour;2000/day` across all callers (a second limit keyed on a constant). It fails closed
+    like the rest. When it trips, everyone gets the same `429` until the window moves; that trades
+    availability for a bounded table, which is acceptable for a non-critical form. Both public
+    waitlist routes key their per-client limit on the IPv6 /64 (IPv4 unchanged, IPv4-mapped
+    addresses as IPv4), so one IPv6 customer cannot multiply its budget by 2^64. The limiter's
+    default key for every other route is unchanged.
+13. **Privacy wording (`safety` A3).** The waitlist table keeps only the form fields and our own
+    status and timestamps. The app's access log and the auth proxy's log also record each request's
+    IP address and time. No retention period for those logs is documented for the self-hosted
+    deployment, so the page names the logs and does not promise a period.
+14. **Pending, not decided here.** The user chose to open the sign-up funnel past the auth proxy
+    later, so that invitees can register (BETA-06 item 10(a)). `safety` is reviewing that
+    separately, against the preconditions in BETA-06 item 9. Neither this ADR nor
+    `api.waitlist v1` covers it; it gets its own decision.
+
+The contracts stay `api.waitlist v1` and `models.waitlist-entries v1`, amended again before release.
+None of this is on `main` yet, so the version is not bumped (the precedent above), and
+`removal_requested_at` is added to revision `e5a7c9b1d3f4` in place.
