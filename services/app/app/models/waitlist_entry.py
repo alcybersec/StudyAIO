@@ -35,6 +35,9 @@ class WaitlistEntry(Base):
         String(36), ForeignKey("invite_codes.id", ondelete="SET NULL"), nullable=True
     )
     invited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    removal_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
@@ -51,5 +54,6 @@ class WaitlistEntry(Base):
         Index("ix_waitlist_entries_email", "email", unique=True),
         Index("ix_waitlist_entries_invite_id", "invite_id"),
         Index("ix_waitlist_entries_status_created_at", "status", "created_at"),
+        Index("ix_waitlist_entries_removal_requested_at", "removal_requested_at"),
         CheckConstraint("status IN ('waiting', 'invited')", name="ck_waitlist_entries_status"),
     )
