@@ -117,37 +117,44 @@ test.describe('Landing page, closed beta', () => {
     await closeSession(context)
   })
 
-  test('the honeypot exists, is hidden and cannot be reached with the keyboard', async ({ browser }) => {
-    const { context, page } = await landing(browser, 'invite')
+  for (const formName of ['Open-beta waitlist', 'Remove me from the waitlist']) {
+    test(`the honeypot in the "${formName}" form exists, is hidden and cannot be reached with the keyboard`, async ({
+      browser,
+    }) => {
+      const { context, page } = await landing(browser, 'invite')
 
-    const honeypot = page.locator('input[name=website]')
-    await expect(honeypot).toHaveCount(1)
-    // Playwright counts any non-empty box as visible, and the input keeps its own
-    // size inside a clipped wrapper, so assert what a person can actually see:
-    // the wrapper is 0x0 with overflow hidden, and the field sits off-screen.
-    const wrapper = honeypot.locator('xpath=ancestor::div[@aria-hidden="true"][1]')
-    await expect(wrapper).toHaveCSS('overflow', 'hidden')
-    const box = await wrapper.boundingBox()
-    expect(box?.width).toBe(0)
-    expect(box?.height).toBe(0)
-    const field = await honeypot.boundingBox()
-    expect(field && field.x + field.width < 0).toBe(true)
-    await expect(honeypot).toHaveAttribute('tabindex', '-1')
-    await expect(honeypot).toHaveAttribute('autocomplete', 'off')
-    expect(await honeypot.evaluate((el) => (el as HTMLInputElement).value)).toBe('')
-    expect(await honeypot.evaluate((el) => el.closest('[aria-hidden="true"]') !== null)).toBe(true)
+      // Both forms carry a field named "website", so scope to the form under test.
+      const form = page.getByRole('form', { name: formName })
+      const honeypot = form.locator('input[name=website]')
+      await expect(honeypot).toHaveCount(1)
+      await expect(page.locator('input[name=website]')).toHaveCount(2)
+      // Playwright counts any non-empty box as visible, and the input keeps its own
+      // size inside a clipped wrapper, so assert what a person can actually see:
+      // the wrapper is 0x0 with overflow hidden, and the field sits off-screen.
+      const wrapper = honeypot.locator('xpath=ancestor::div[@aria-hidden="true"][1]')
+      await expect(wrapper).toHaveCSS('overflow', 'hidden')
+      const box = await wrapper.boundingBox()
+      expect(box?.width).toBe(0)
+      expect(box?.height).toBe(0)
+      const field = await honeypot.boundingBox()
+      expect(field && field.x + field.width < 0).toBe(true)
+      await expect(honeypot).toHaveAttribute('tabindex', '-1')
+      await expect(honeypot).toHaveAttribute('autocomplete', 'off')
+      expect(await honeypot.evaluate((el) => (el as HTMLInputElement).value)).toBe('')
+      expect(await honeypot.evaluate((el) => el.closest('[aria-hidden="true"]') !== null)).toBe(true)
 
-    // Tab through the whole form: focus never lands on it.
-    await waitlistEmail(page).focus()
-    for (let i = 0; i < 6; i += 1) {
-      await page.keyboard.press('Tab')
-      expect(await page.evaluate(() => (document.activeElement as HTMLInputElement | null)?.name)).not.toBe(
-        'website',
-      )
-    }
+      // Tab through the whole form: focus never lands on it.
+      await form.getByLabel('Email (required)').focus()
+      for (let i = 0; i < 6; i += 1) {
+        await page.keyboard.press('Tab')
+        expect(await page.evaluate(() => (document.activeElement as HTMLInputElement | null)?.name)).not.toBe(
+          'website',
+        )
+      }
 
-    await closeSession(context)
-  })
+      await closeSession(context)
+    })
+  }
 
   test('a new address and a repeat get the identical success message and the identical 202', async ({
     browser,
