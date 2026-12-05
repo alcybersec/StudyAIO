@@ -1,6 +1,6 @@
 # ADR 0008 — A public, unauthenticated waitlist surface: landing page and `POST /api/waitlist`
 
-**Status** Proposed · **Date** 2026-12-05 · **Kit version** 1.10.3
+**Status** Accepted (2026-12-05, by the user; see § Amendment 2026-12-05) · **Date** 2026-12-05 · **Kit version** 1.10.3
 
 **Decisions implemented:** `docs/strategy.md` §11, "BETA — Public landing page and open-beta
 waitlist", decisions by the user on 2026-12-05: the landing page and the waitlist endpoint are
@@ -78,10 +78,9 @@ belongs to no user. Floor 2 (no secrets in the tree) covers the invite token the
   the waitlist, which is accepted.
 - The constant answer means a person who mistyped their address gets no feedback. The success
   message says an invitation will come by email if a place opens, not that the address was verified.
-- The waitlist holds personal data indefinitely, and the application cannot delete it yet. Erasure
-  requests go to the operator. An admin delete route, and whether account deletion should remove the
-  matching entry, are open questions (see `models.waitlist-entries v1`, Retention). Answering either
-  bumps that contract, not this ADR, unless the answer exposes a new public route.
+- The waitlist holds personal data until an admin deletes the entry or the person's account is
+  deleted (§ Amendment 2026-12-05). There is no self-service removal for someone who never got an
+  account; they ask an admin, who uses the delete route.
 - Reversing this is cheap: remove the proxy bypass and the route becomes proxy-only again. The table
   and admin flow are useful behind the proxy as well.
 
@@ -107,3 +106,21 @@ belongs to no user. Floor 2 (no secrets in the tree) covers the invite token the
 - **Store the waitlist as invite codes with no token.** Lost: `invite_codes` means "a credential that
   admits someone". Mixing in unvetted public submissions would blur that meaning, and the funnel
   counts would read waitlist rows as issued invites.
+
+## Amendment 2026-12-05
+
+On accepting this ADR the user answered its open questions (`docs/decisions.md` § Rulings,
+2026-12-05):
+
+8. **Admins can delete an entry.** `DELETE /api/admin/waitlist/{entry_id}` (admin only) deletes one
+   row, whether it is `waiting` or `invited`, so an erasure request can always be met. The linked
+   invite is left alone; an admin revokes it through the existing invite revoke route if wanted.
+9. **Account deletion deletes the entry with the same address.** `account_service.delete_user_account`
+   removes the `waitlist_entries` row whose email equals the user's normalised email, in the same
+   transaction as the rest of the account. Floor 4 (user data is never lost) is not engaged: a
+   waitlist entry is neither an upload nor generated content, and account deletion is in any case
+   the floor's one explicit exception. `safety` confirms this in BETA-06.
+10. **The rate limit stays `5/minute;30/hour` per IP**, as a setting.
+
+The interface is `api.waitlist v1` and `models.waitlist-entries v1` in `docs/CONTRACTS.md`,
+amended before implementation (nothing was built against the first text, so no version bump).
