@@ -57,6 +57,7 @@ from app.services import (
     preview_service,
     settings_service,
     summary_service,
+    waitlist_service,
 )
 
 logger = structlog.get_logger()
@@ -78,6 +79,10 @@ GLOBAL_TABLES = frozenset(
         # Stripe's opaque event ids, kept indefinitely (`models.stripe-webhook-events v1`).
         # No user_id; deletion unlinks the customer id instead (`_unlink_stripe_events`).
         "stripe_webhook_events",
+        # Pre-account visitors (`models.waitlist-entries v1`): no user_id, so the
+        # generic loop skips it. `delete_user_account` removes the one entry
+        # carrying the deleted user's email through `waitlist_service.delete_by_email`.
+        "waitlist_entries",
     }
 )
 
@@ -429,6 +434,14 @@ async def delete_user_account(
         result = await session.execute(delete(table).where(predicate))
         if result.rowcount:
             counts[table.name] = result.rowcount
+
+    # The waitlist row carries no user_id, so it is matched by the account's email
+    # and removed before the user row it is read from; same transaction, no commit.
+    email = await session.scalar(select(User.email).where(User.id == user_id))
+    if email:
+        removed = await waitlist_service.delete_by_email(session, email, reason="account_deletion")
+        if removed:
+            counts["waitlist_entries"] = removed
 
     result = await session.execute(delete(User.__table__).where(User.__table__.c.id == user_id))
     counts["users"] = result.rowcount

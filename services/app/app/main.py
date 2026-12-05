@@ -46,6 +46,7 @@ from app.api import (
     summaries_router,
     uploads_router,
     usage_router,
+    waitlist_router,
     weakspots_router,
 )
 from app.config import settings
@@ -69,6 +70,7 @@ from app.core.exceptions import (
     StudyAIOError,
     TargetedDailyCapError,
     UserExistsError,
+    WaitlistAlreadyInvitedError,
 )
 from app.core.logging import configure_logging
 from app.core.observability import init_sentry
@@ -436,6 +438,7 @@ app.include_router(exports_router, prefix="/api", tags=["exports"])
 app.include_router(courseops_router, prefix="/api", tags=["courseops"])
 app.include_router(auth_router, prefix="/api", tags=["auth"])
 app.include_router(admin_router, prefix="/api", tags=["admin"])
+app.include_router(waitlist_router, prefix="/api", tags=["waitlist"])
 app.include_router(analytics_router, prefix="/api", tags=["analytics"])
 app.include_router(chat_router, prefix="/api", tags=["chat"])
 app.include_router(gamification_router, prefix="/api", tags=["gamification"])
@@ -520,6 +523,21 @@ async def global_ceiling_handler(request: Request, exc: GlobalCeilingError) -> J
 async def invite_error_handler(request: Request, exc: InviteError) -> JSONResponse:
     """Handle invalid invite codes with 400."""
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(WaitlistAlreadyInvitedError)
+async def waitlist_already_invited_handler(
+    request: Request, exc: WaitlistAlreadyInvitedError
+) -> JSONResponse:
+    """Handle a second invite for one waitlist entry with 409 and a stable code."""
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": str(exc),
+            "code": "waitlist_already_invited",
+            "invite_id": exc.invite_id,
+        },
+    )
 
 
 @app.exception_handler(RegistrationClosedError)

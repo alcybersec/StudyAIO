@@ -9,6 +9,9 @@ Outage policy, when the store is unreachable:
 * ``/api/auth/*`` **fails closed**: the request gets a 503. Login, registration
   and password reset are the brute-force surface; an attacker who can knock Redis
   over must not thereby switch the throttle off.
+* ``/api/waitlist`` **fails closed** too: it is public, writes a row for any
+  internet caller and has no second throttle, so failing open would let a flood
+  write without bound while the store is down.
 * everything else **fails open** (logged): a cache outage should not take the
   whole product down. Cost-bearing routes keep their separate AI-call ceilings.
 
@@ -41,7 +44,7 @@ logger = structlog.get_logger()
 RATE_LIMIT_STRATEGY = "moving-window"
 
 #: Paths whose limits protect credentials and therefore fail closed.
-FAIL_CLOSED_PREFIXES = ("/api/auth/",)
+FAIL_CLOSED_PREFIXES = ("/api/auth/", "/api/waitlist")
 
 
 def resolve_storage_uri(configured: str, redis_url: str) -> str:

@@ -207,6 +207,14 @@ class InviteError(StudyAIOError):
     pass
 
 
+class WaitlistAlreadyInvitedError(StudyAIOError):
+    """Raised when a waitlist entry that is not `waiting` is invited again."""
+
+    def __init__(self, invite_id: str | None = None):
+        self.invite_id = invite_id
+        super().__init__("This waitlist entry has already been invited.")
+
+
 class RegistrationClosedError(StudyAIOError):
     """Raised when registration is disabled entirely (REGISTRATION_MODE=closed)."""
 

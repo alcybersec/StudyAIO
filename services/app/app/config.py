@@ -127,6 +127,9 @@ class Settings(BaseSettings):
     #: never blocked, tight enough that the endpoint is not a spam vector.
     rate_limit_feedback: str = "10/minute"
     rate_limit_usage_events: str = "60/minute"
+    #: Per IP, on the public waitlist form. Its only brake (no account, no
+    #: captcha), so the limiter fails closed on this path.
+    rate_limit_waitlist: str = "5/minute;30/hour"
 
     # OpenAPI
     openapi_enabled: bool = True
