@@ -104,6 +104,10 @@ PUBLIC_BY_DESIGN: dict[str, str] = {
         "open-beta waitlist form for visitors with no account; per-IP limit that fails "
         "closed, answers one constant 202 for new, duplicate and honeypot (ADR 0008)"
     ),
+    "POST /api/waitlist/removal-requests": (
+        "removal request from a visitor with no account; flags only, answers one constant 202 "
+        "whatever the address, per-network limit that fails closed (ADR 0008)"
+    ),
     "GET /api/auth/demo-login": "mints the shared demo session; inert unless DEMO_ENABLED",
     # Webhooks. Third parties cannot present a user cookie, so each carries its
     # own authentication — the check to keep an eye on is that one, not this.

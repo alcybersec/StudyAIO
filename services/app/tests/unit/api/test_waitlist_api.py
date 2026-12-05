@@ -124,6 +124,7 @@ async def test_list_passes_the_filter_and_page_and_serialises_accepted_at(client
         field_of_study=None,
         status="invited",
         invite_id="inv-1",
+        removal_requested_at=datetime(2026, 12, 7, tzinfo=UTC),
         invited_at=datetime(2026, 12, 5, tzinfo=UTC),
         invite=SimpleNamespace(accepted_at=accepted),
         created_at=datetime(2026, 12, 1, tzinfo=UTC),
@@ -132,13 +133,20 @@ async def test_list_passes_the_filter_and_page_and_serialises_accepted_at(client
         waitlist_service, "list_entries", new=AsyncMock(return_value=([entry], 7))
     ) as mock:
         response = await client.get(
-            "/api/admin/waitlist", params={"status": "invited", "offset": 3, "limit": 2}
+            "/api/admin/waitlist",
+            params={"status": "invited", "removal_requested": "true", "offset": 3, "limit": 2},
         )
     assert response.status_code == 200, response.text
     body = response.json()
     assert (body["total"], body["offset"], body["limit"]) == (7, 3, 2)
     assert body["entries"][0]["invite_accepted_at"].startswith("2026-12-06")
-    assert mock.await_args.kwargs == {"status": "invited", "offset": 3, "limit": 2}
+    assert body["entries"][0]["removal_requested_at"].startswith("2026-12-07")
+    assert mock.await_args.kwargs == {
+        "status": "invited",
+        "removal_requested": True,
+        "offset": 3,
+        "limit": 2,
+    }
 
 
 async def test_invite_error_is_400_with_the_message(client_as):
@@ -244,3 +252,95 @@ async def test_store_outage_on_the_public_route_is_503_and_nothing_is_written(as
     assert response.headers["retry-after"] == "5"
     assert response.json() == {"detail": "Service temporarily unavailable. Please retry shortly."}
     submit.assert_not_awaited()  # load-bearing: failing open would have written the row
+
+
+# -- removal requests (BETA-01b) ------------------------------------------------
+
+REMOVAL = "/api/waitlist/removal-requests"
+
+
+async def test_removal_outcomes_are_byte_identical_through_the_real_service(
+    async_client, mock_session
+):
+    answers = []
+    for rowcount, extra in ((1, {}), (0, {}), (0, {"website": HONEYPOT})):
+        result = MagicMock()
+        result.rowcount = rowcount
+        mock_session.execute.return_value = result
+        answers.append(await async_client.post(REMOVAL, json={"email": EMAIL, **extra}))
+    first = answers[0]
+    assert first.status_code == 202 and first.json() == {"status": "received"}
+    skip = {"date", "x-request-id"}
+    for other in answers[1:]:
+        assert other.content == first.content
+        assert {k: v for k, v in other.headers.items() if k not in skip} == {
+            k: v for k, v in first.headers.items() if k not in skip
+        }
+
+
+async def test_removal_request_logs_the_outcome_only(async_client, mock_session):
+    result = MagicMock()
+    result.rowcount = 1
+    mock_session.execute.return_value = result
+    with structlog.testing.capture_logs() as logs:
+        await async_client.post(REMOVAL, json={"email": EMAIL})
+        await async_client.post(REMOVAL, json={"email": EMAIL, "website": HONEYPOT})
+    events = [e for e in logs if e["event"] == "waitlist_removal_request"]
+    assert len(events) == 2
+    assert all(set(e) <= {"event", "outcome", "log_level"} for e in events)
+    blob = repr(logs).lower()
+    assert EMAIL.lower() not in blob and HONEYPOT.lower() not in blob
+
+
+async def test_removal_store_outage_is_503_and_nothing_is_written(async_client):
+    from slowapi import Limiter
+
+    def store_down(self, request, endpoint_func, in_middleware=True):
+        raise ConnectionError("store unreachable")
+
+    with (
+        patch.object(Limiter, "_check_request_limit", store_down),
+        patch.object(
+            waitlist_service, "request_removal", new=AsyncMock(return_value="flagged")
+        ) as removal,
+    ):
+        response = await async_client.post(REMOVAL, json={"email": EMAIL})
+    assert response.status_code == 503
+    removal.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("host", "key"),
+    [
+        ("2001:db8:abcd:12:1:2:3:4", "2001:db8:abcd:12::/64"),
+        ("2001:db8:abcd:12::99", "2001:db8:abcd:12::/64"),
+        ("::ffff:203.0.113.9", "203.0.113.9"),
+        ("203.0.113.9", "203.0.113.9"),
+        ("fe80::1%eth0", "fe80::/64"),
+        ("testclient", "testclient"),
+    ],
+)
+def test_client_key_buckets_ipv6_by_slash64(host, key):
+    from app.core.rate_limit import waitlist_client_key
+
+    request = SimpleNamespace(
+        client=SimpleNamespace(host=host), headers={"x-forwarded-for": "1.2.3.4"}
+    )
+    assert waitlist_client_key(request) == key
+
+
+async def test_global_ceiling_trips_below_the_per_client_limit(
+    async_client, monkeypatch
+):
+    """Three submits are under 5/minute per client; only the global 2/hour can stop the third."""
+    from app.config import settings
+    from app.core.rate_limit import limiter
+
+    monkeypatch.setattr(settings, "rate_limit_waitlist_global", "2/hour")
+    limiter.reset()
+    with patch.object(waitlist_service, "submit", new=AsyncMock(return_value="created")):
+        statuses = [
+            (await async_client.post(PUBLIC, json={"email": f"g{i}@example.com"})).status_code
+            for i in range(3)
+        ]
+    assert statuses == [202, 202, 429]
