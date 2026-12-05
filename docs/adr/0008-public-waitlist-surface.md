@@ -1,6 +1,6 @@
 # ADR 0008 — A public, unauthenticated waitlist surface: landing page and `POST /api/waitlist`
 
-**Status** Accepted (2026-12-05, by the user; see § Amendment 2026-12-05) · **Date** 2026-12-05 · **Kit version** 1.10.3
+**Status** Accepted (2026-12-05, by the user; see § Amendment 2026-12-05, (b) and (c)) · **Date** 2026-12-05 · **Kit version** 1.10.3
 
 **Decisions implemented:** `docs/strategy.md` §11, "BETA — Public landing page and open-beta
 waitlist", decisions by the user on 2026-12-05: the landing page and the waitlist endpoint are
@@ -161,3 +161,31 @@ APPROVE with advisories), the user decided on 2026-12-05 (`docs/decisions.md` §
 The contracts stay `api.waitlist v1` and `models.waitlist-entries v1`, amended again before release.
 None of this is on `main` yet, so the version is not bumped (the precedent above), and
 `removal_requested_at` is added to revision `e5a7c9b1d3f4` in place.
+
+## Amendment 2026-12-05 (c)
+
+After `safety`'s BETA-07 review of the sign-up funnel (`docs/security/threat-model.md` § 5,
+"2026-12-05, BETA-07"), the user ruled on 2026-12-05 on the question Decision 14 left open:
+
+15. **The sign-up funnel stays closed behind the auth proxy.** The proxy bypasses exactly the
+    landing page, the SPA's static assets, `GET /api/auth/config`, `POST /api/waitlist` and
+    `POST /api/waitlist/removal-requests`. Login, register, the password and verification flows, OAuth
+    and every other route stay behind the proxy. This settles Decision 14: BETA-07's Tier F and
+    Tier A are not opened.
+16. **The invite path is an app invite plus a proxy account.** Inviting from the waitlist
+    (`POST /api/admin/waitlist/{entry_id}/invite`) still issues an app invite code through
+    `invite_service.create_email_invite`, unchanged from Decision 6. Because the invitee must pass the
+    auth proxy to reach `/register`, the operator also creates an auth-proxy account for each invitee
+    before sending the invite. The app does not create or manage proxy accounts; that step is the
+    operator's, outside the codebase.
+17. **The auth hardening still ships, as defence in depth.** Items F1-F4 and A1-A3 land in task
+    BETA-08 even though the funnel stays closed, so the proxy is not the only control on login,
+    password reset and admin access. F4: every admin route (`require_role("admin")`) requires the
+    caller to have MFA enabled, behind the setting `ADMIN_REQUIRE_MFA`, default `true`.
+18. **Consequence.** Invitations are manual and the volume is low: each one costs the operator a
+    proxy account as well as an admin click. That is accepted for a closed beta. Opening the sign-up
+    funnel past the proxy later needs a new amendment to this ADR and a fresh `safety` review; it is
+    not authorised by BETA-07's conditions alone.
+
+The contracts stay `api.waitlist v1` and `models.waitlist-entries v1`; this amendment changes no
+route, field or status code.
