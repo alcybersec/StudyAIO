@@ -1,6 +1,6 @@
 # StudyAIO threat model
 
-**Owner:** `safety` · **First written:** 2026-10-11 (M32 gate) · **Last delta:** 2026-10-22 (M34 gate)
+**Owner:** `safety` · **First written:** 2026-10-11 (M32 gate) · **Last delta:** 2026-12-05 (BETA-06, public waitlist)
 
 This is a living document. Every gate's Floors file links to it and adds a dated delta (§5).
 The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
@@ -29,6 +29,8 @@ The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
 ## 2. Actors
 
 - **Anonymous internet caller.** Reaches the reverse proxy, then `ui` and `api`. On prod, registration is invite-only.
+  From BETA-OPS on, the auth proxy lets this caller through to the SPA shell, `GET /api/auth/config` and
+  `POST /api/waitlist` and to nothing else (§5, 2026-12-05).
 - **Authenticated user (tenant).** Can be malicious toward other tenants (floor 1) or toward the operator's budget.
 - **Uploaded content.** This is attacker-controlled text that reaches the AI (prompt injection) and the parsers
   (PDF, DOCX and PPTX parsing in the worker pools, non-root uid 999 since SEC-006).
@@ -50,6 +52,7 @@ The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
 | B8 | Cost | Per-user quota, global daily ceilings and metering on upload, batch, retry, reclassify, merge, review-resolve, CourseOps, chat, Q&A, concepts and, since `421dfa9`, the instance-provider path of `POST /api/settings/test-ai` (QUOTA-01/COST-01, M32 G1). Every ADR 0003 request-time site's route checks the caller's quota before the spend and records against the caller (`test_floor3_request_time_ai_quota.py`) | Own-credential test-ai is rate limited (5/min) but not quota-checked, by design: it spends the user's money. Concepts records only a successful call; a failed provider call there is not metered |
 | B9 | CI/CD → prod | Images by SHA from GHCR. `deploy.sh` refuses without the encryption key (exit 68) or without a good pre-migration dump (exit 67), and migrates in a one-off container before start (R-028). `dependency-audit` CI job (pip-audit on the lock, npm audit high/critical; allowlist empty) | Since `8c64d1c` the key check runs the image's own `secret_box.check_startup()` (validity and test-key refusal) and `pip-audit` is pinned (`2.10.1`). The host's `deploy.sh` is a manually installed copy and can drift from the repo |
 | B10 | Telegram → bot webhook | Since SEC-015, `X-Telegram-Bot-Api-Secret-Token` is checked with `hmac.compare_digest` against `TELEGRAM_WEBHOOK_SECRET` before anything runs. Unset on a multi-user instance means every call is refused. An authentic update can only pair its chat with the row whose digest matches a `/start` code (SEC-014). Pinned in `test_floor2_telegram_webhook_secret.py` | Single-user with no secret accepts (ruled acceptable, SEC-015 §3). F1 and F2 are fixed: `configure_logging` caps every URL- or credential-logging library (`httpx`, `httpcore`, `googleapiclient`, `stripe`, `requests_oauthlib`, `oauthlib`, `botocore`, `boto3`, `urllib3`) at `WARNING` whatever `LOG_LEVEL` says. The secret must be 32-256 chars of `[A-Za-z0-9_-]` or the app refuses to start. Pairing codes never expire (R-048) |
+| B11 | Internet (past the auth proxy) → SPA shell, `GET /api/auth/config`, `POST /api/waitlist` (ADR 0008, BETA) | The only API routes the proxy bypasses. Every unauthenticated route is classified as opened or kept behind the proxy, and the two opened routes' response fields are pinned (`test_beta_public_surface.py`). The submit answers one constant `202` for a new address, a duplicate and a honeypot hit; `INSERT … ON CONFLICT DO NOTHING`, so the first write wins. Per-IP `5/minute;30/hour`, keyed on `request.client.host`, failing closed (`503`). No mail, task or AI call on the public trigger. Admin list, invite and delete are `require_role("admin")`. No submitted value in a log line or metric label | The per-IP key is only as good as `FORWARDED_ALLOW_IPS` and the proxy chain (B1); one IPv6 /64 is 2^64 buckets; no global ceiling on inserts. A duplicate costs one WAL flush less than a new address (timing, §5). The access log records the submitter's address and time, which the table does not |
 
 ## 4. Out of scope or accepted
 
@@ -476,3 +479,129 @@ Gate review: `docs/gates/M34/floors.md`. Verdict: APPROVE.
 7. **Still open.** R-048 (pairing codes never expire). (R-010, join-scoped `review_items` and
    `quiz_attempts` since M31, is closed in M35: see B2.) Every pool still gets the whole `.env`. The `models.secrets-at-rest v3` column drop is due in
    the next release. Option B is in the backlog.
+
+### 2026-12-05, BETA-06 (public landing page and open-beta waitlist, ADR 0008)
+
+Reviewed `task/BETA-landing-waitlist` @ `1648e71` against `origin/main`: `api.waitlist v1`,
+`models.waitlist-entries v1`, ADR 0008 with its amendment, the model and migration, `waitlist_service`,
+`api/waitlist.py`, the admin waitlist routes, the account-deletion change, the limiter, the guard-test
+edits and the UI (`LandingPage`, `components/landing/*`, `WaitlistPanel`, `ProtectedRoute`). Pins:
+`services/app/tests/safety/test_beta_public_surface.py`. Verdict: APPROVE, with the operator
+conditions in item 9.
+
+1. **What changes.** For the first time a request can reach the app without passing the auth proxy.
+   The new boundary is B11. The app's own login, MFA and registration have so far only ever faced
+   people the proxy had already admitted; BETA does **not** change that, because the login funnel
+   stays behind the proxy (item 9).
+2. **Floor 1 holds.** `waitlist_entries` has no owner and joins `UNOWNED_TABLES` and
+   `GLOBAL_TABLES`. The public route inserts and returns only `{"status": "received"}`. The three
+   admin routes are `require_role("admin")`, which is the same scope as `invite_codes`. The scoping-guard exemptions
+   for invite and delete are justified: no caller owns an entry, and erasure must reach any of them.
+   Only `waitlist_service` and the admin router touch `WaitlistEntry`. A mass-assignment attempt fails:
+   both bodies are `extra="forbid"`, `status` and `invite_id` are not request fields, and the invite
+   address is the entry's, never the body's.
+3. **Floor 2 holds.** Log lines carry an outcome, an entry id, an invite id or a deletion reason,
+   never an address, name, institution, field or honeypot value. Metric labels are `outcome` and
+   `reason`, both closed sets. The 409 body carries an invite id, and only to an admin. The invite URL goes to the admin who
+   minted it, as `POST /api/admin/invites/send` already does. The token is stored only as a hash.
+   Nothing new in the tree resembles a secret. The UI bundle inlines only `VITE_SENTRY_*` (a DSN is
+   public by design) and `VITE_GOOGLE_CLIENT_ID` (public), and the build emits no source maps.
+4. **Floor 3 untouched.** No adapter, gateway or `get_agent` site changed. The public submit reaches no
+   mail, no queued task and no AI (pinned).
+5. **Floor 4 holds.** A waitlist entry is neither an upload nor generated content, so it is not in
+   `CONTENT_MODELS` (pinned in this file and in the contract test). Its two delete sites remove rows from
+   `waitlist_entries` only, import no storage, and touch nothing under `data/`. Account deletion removes
+   the entry carrying the user's normalised email after reading it from the users row and before
+   deleting that row, in the same transaction with no commit of its own. Account deletion is the floor's own exception in
+   any case. Deleting an invite sets the entry's `invite_id` to NULL and never removes the entry.
+6. **Enumeration.** The body, status and headers are identical for new, duplicate and honeypot.
+   Shape errors (`422`) never consult stored rows. The rate limit is per IP, never per address. Timing
+   differs: a new address costs an insert and a WAL flush at commit, a duplicate costs an index probe,
+   and a honeypot hit costs no statement at all. The gap is well under a millisecond on the
+   database against tens of milliseconds of network jitter. Separating it would take hundreds of samples per address at
+   30 per hour per IP. Each probe of an address not on the list also *adds* it, so the attacker
+   poisons the answer for the next probe. **Accepted at this scale**; revisit if the list
+   becomes sensitive (for example, if it ever stores who was rejected).
+7. **Abuse.** The brakes are the per-IP limit (fail-closed, moving window), the honeypot, the unique
+   index and the 200/254-character caps. Residuals: (a) a validation failure is answered before the
+   limiter counts, so `422` traffic is unthrottled, although it writes nothing; (b) request bodies
+   are read in full before validation, so the body-size cap is the proxy's job; (c) an IPv6 client
+   controls a /64, which is 2^64 separate buckets; (d) there is no global ceiling, so a botnet can fill the table, though only an admin ever sees it
+   and every row can be deleted; (e) first write wins, so someone who knows an address can
+   pre-register it with a junk name before its owner does. The admin sees the junk, but the invite email
+   carries only the admin's note, so nothing the visitor typed is sent to anyone.
+8. **CSRF, CORS and the SPA.** The submit takes no cookie, so cross-site submission is no stronger
+   than a direct one. It needs a JSON body, so a plain HTML form post answers `422`. Admin routes keep the
+   existing `SameSite=Lax` cookies and CORS allowlist, unchanged. Visitor text reaches the admin
+   panel only as React text and attributes, never as HTML. The SPA bundle is the same for every path,
+   so opening `/` publishes the code of every page, admin pages included. That is acceptable because the API enforces
+   every role. The shell must have `GET /api/auth/config`: if that route is blocked, the client treats the
+   instance as self-hosted and renders the app shell (whose API calls then fail at the proxy), not
+   the landing page. An anonymous visitor's `GET /api/auth/me` (and the `POST /api/auth/refresh` it
+   triggers) are expected to fail at the proxy; the client then treats the visitor as signed out.
+9. **BETA-OPS: operator path list for the auth proxy.** Open these and nothing else. Match each one
+   as an exact path, with the method restricted, after the proxy's own path normalisation; never
+   use a prefix or regex on `/api/`:
+
+   | Open past the proxy | Method | Why |
+   |---|---|---|
+   | `/` (exact) | GET, HEAD | the landing page (`index.html`) |
+   | `/assets/*` | GET, HEAD | hashed JS/CSS bundles |
+   | `/vite.svg`, `/apple-touch-icon.png`, `/pwa-192x192.png`, `/pwa-512x512.png`, `/manifest.webmanifest` | GET, HEAD | icons and manifest the shell references |
+   | `/api/auth/config` | GET | beta status and login options; six instance flags (pinned) |
+   | `/api/waitlist` | POST | the waitlist form |
+
+   Keep behind the proxy (the default is everything else; these are listed because each is tempting
+   or dangerous):
+
+   | Path | Why it stays closed |
+   |---|---|
+   | `/login`, `/register`, `/forgot-password`, `/reset-password`, `/verify-email`, every other SPA path | not needed for the landing page. Opening one serves only the same shell, but its forms would post to closed routes |
+   | `/api/auth/*` other than `GET /api/auth/config` | the login funnel. Opening it makes the app's own auth the internet boundary; see conditions below |
+   | `/api/admin/*` | admin waitlist and everything else; cookie plus role is not to be the only gate at BETA |
+   | `/api/auth/demo-login` | mints a session |
+   | `/health`, `/health/*` | reports database and Redis state |
+   | `/metrics`, `/docs`, `/redoc`, `/openapi.json` | route inventory and traffic; `OPENAPI_ENABLED` defaults to true |
+   | `/sw.js` | not needed by an anonymous visitor; leave it with the app |
+   | all webhooks (`/api/billing/webhook`, `/api/calendar/webhook`, `/api/notifications/telegram/webhook`) | not BETA's decision; each has its own authentication and its own exposure review |
+
+   Conditions before opening, checked by the operator:
+
+   - **Real client address.** With the bypass live, submit from two different networks. The access
+     log's `client_ip` must show each true address, not the proxy's. A request with a forged
+     `X-Forwarded-For: 203.0.113.9` must not show `203.0.113.9`. `FORWARDED_ALLOW_IPS` must list
+     every hop between the edge and the API, and nothing a client can reach directly. If the edge
+     reaches the API through the UI container, both hops count. Otherwise the per-IP limit becomes one bucket for the
+     whole internet (B1): five sign-ups a minute in total, and the same for login and registration.
+   - **Body size.** The proxy caps the request body on `POST /api/waitlist` (a few KB is ample).
+   - **IPv6.** Either the public listener has no IPv6, or the proxy rate-limits `POST /api/waitlist`
+     per /64 in addition to the app's per-address limit.
+   - **Unchanged elsewhere.** `JWT_SECRET_KEY` is not the default (startup refuses it anyway),
+     `COOKIE_SECURE=true` and `REGISTRATION_MODE` is `invite` or `closed`.
+   - **Watch.** `studyaio_waitlist_submissions_total` by outcome and the `limit` series of
+     `studyaio_login_throttle_unavailable_total`. A rising `honeypot` or `created` rate is the cue
+     for item 10(b).
+
+   **Opening the login funnel is a separate decision.** If the operator later opens `/api/auth/*`
+   (for example so that invitees can register, item 10(a)), the app's own auth becomes the internet
+   boundary, and that needs its own `safety` review. The preconditions to review then are: per-IP
+   limits on every credential route keyed on the real client address, failing closed (SEC-10, in
+   place); the per-account login throttle (in place, fails open by design); MFA required for every
+   admin account, enforced by an operator check because the app does not enforce it; registration
+   kept invite-only; `forgot-password` and `resend-verification` reviewed as public mail triggers;
+   OAuth callback URLs restricted to the public origin; `OPENAPI_ENABLED=false`.
+10. **Advisory findings (non-blocking).**
+    (a) An invite links to `/register?invite=…`, which is behind the proxy. A waitlisted person has no proxy
+    account, so the invite cannot be redeemed as BETA-OPS stands. The operator must either provision
+    proxy access per invitee or take the login-funnel decision in item 9. This is a functional gap and
+    the Orchestrator's call, not a floor.
+    (b) `backend`: add a global ceiling on waitlist inserts (for example a second limit keyed on a
+    constant) and an IPv6 /64 key for the public route, so the brake does not rest on the proxy alone.
+    (c) `frontend`: the privacy line says "We store only what you enter here", but the access log
+    also records the submitter's IP address and time (`AccessLogMiddleware`), and so does the proxy.
+    Reword it, for example to "The waitlist stores only what you enter here; our server logs keep your IP
+    address briefly to stop abuse", and add the contact address (the `TODO(BETA-04)`) before launch:
+    erasure for someone with no account depends on it.
+    (d) Account deletion erases the waitlist entry only when the account's email matches it. A person
+    who registered with a different address keeps the entry until an admin deletes it. This is documented in the
+    ADR consequences and accepted.
