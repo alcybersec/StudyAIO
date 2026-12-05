@@ -171,3 +171,8 @@ function classifyByStatus(
 
   return new AppApiError(extractMessage(body, `Request failed (${status})`), status, detail)
 }
+
+/** Admin routes answer 403 `code: "mfa_required"` until the admin has enrolled MFA. */
+export function isMfaRequiredError(err: unknown): boolean {
+  return err instanceof AppApiError && err.status === 403 && err.code === 'mfa_required'
+}

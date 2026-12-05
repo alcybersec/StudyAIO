@@ -8,7 +8,6 @@ import {
   Badge,
   Button,
   EmptyState,
-  ErrorState,
   PageHeader,
   SectionLabel,
   Select,
@@ -24,6 +23,7 @@ import type { AdminUser } from '../types'
 import { InvitePanel } from '../components/admin/InvitePanel'
 import { WaitlistPanel } from '../components/admin/WaitlistPanel'
 import { AddUserForm } from '../components/admin/AddUserForm'
+import { AdminQueryError } from '../components/admin/AdminQueryError'
 import { UserRowActions } from '../components/admin/UserRowActions'
 import { BetaFunnel } from '../components/admin/BetaFunnel'
 import { AiFeedbackPanel } from '../components/admin/AiFeedbackPanel'
@@ -57,7 +57,7 @@ function MetricCard({ label, value }: { label: string; value: string | number })
 function MetricsGrid() {
   const { t } = useTranslation()
 
-  const { data: metrics, isLoading, isError, refetch } = useSystemMetrics()
+  const { data: metrics, isLoading, isError, error, refetch } = useSystemMetrics()
 
   if (isLoading) {
     return (
@@ -73,7 +73,7 @@ function MetricsGrid() {
   }
 
   if (isError && !metrics) {
-    return <ErrorState compact title={t("System metrics couldn't load")} onRetry={() => refetch()} />
+    return <AdminQueryError error={error} title={t("System metrics couldn't load")} onRetry={() => refetch()} />
   }
 
   if (!metrics) return null
@@ -301,6 +301,7 @@ export function AdminPage() {
     data: usersData,
     isLoading: usersLoading,
     isError: usersError,
+    error: usersErrorValue,
     refetch: refetchUsers,
   } = useAdminUsers({
     role: roleFilter === 'all' ? undefined : roleFilter,
@@ -397,7 +398,11 @@ export function AdminPage() {
           <UsersSkeleton />
         ) : usersError && !usersData ? (
           <div className="p-4">
-            <ErrorState compact title={t("Users couldn't load")} onRetry={() => refetchUsers()} />
+            <AdminQueryError
+              error={usersErrorValue}
+              title={t("Users couldn't load")}
+              onRetry={() => refetchUsers()}
+            />
           </div>
         ) : usersData && usersData.users.length > 0 ? (
           <>

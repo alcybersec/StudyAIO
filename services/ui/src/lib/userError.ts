@@ -34,6 +34,9 @@ export function userErrorMessage(err: unknown, fallback?: string): string {
       case 402:
         return i18n.t('This is over your plan limit.')
       case 403:
+        if (err.code === 'mfa_required') {
+          return i18n.t('Two-factor authentication is required for admin features')
+        }
         return i18n.t("You don't have permission to do that.")
       case 404:
         return i18n.t('It may have been removed — this item no longer exists.')
