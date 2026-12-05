@@ -100,6 +100,10 @@ PUBLIC_BY_DESIGN: dict[str, str] = {
         "second leg of an OAuth sign-in; authenticates by the pending-MFA cookie the "
         "callback issued, so there is no session cookie yet by construction"
     ),
+    "POST /api/waitlist": (
+        "open-beta waitlist form for visitors with no account; per-IP limit that fails "
+        "closed, answers one constant 202 for new, duplicate and honeypot (ADR 0008)"
+    ),
     "GET /api/auth/demo-login": "mints the shared demo session; inert unless DEMO_ENABLED",
     # Webhooks. Third parties cannot present a user cookie, so each carries its
     # own authentication — the check to keep an eye on is that one, not this.

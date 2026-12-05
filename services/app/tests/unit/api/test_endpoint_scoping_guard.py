@@ -91,6 +91,14 @@ GUARDED_ELSEWHERE: dict[str, str] = {
         "The invite's `email` is a recipient, not an owner — nobody authenticates as it, "
         "and the addressee has no account yet, so there is no caller to scope to"
     ),
+    "admin:invite_waitlist_entry:waitlist_service.invite_entry": (
+        "admin-only route behind require_role('admin'); a waitlist entry belongs to no user "
+        "(a visitor with no account wrote it), so there is no owner to scope to"
+    ),
+    "admin:delete_waitlist_entry:waitlist_service.delete_entry": (
+        "admin-only route behind require_role('admin'); a waitlist entry belongs to no user, "
+        "and an admin must be able to erase any of them on request"
+    ),
     "feedback:set_feedback_status:feedback_service.set_status": (
         "admin-only route behind require_role('admin'); triaging is deliberately "
         "cross-user — an admin acts on everyone's feedback, and scoping it to the "
