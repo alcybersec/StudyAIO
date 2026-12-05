@@ -14,6 +14,7 @@ is the index plus the small rulings that do not warrant one.
 | [0005](adr/0005-floor3-embedding-gateway.md) | Floor 3 covers embeddings through a second gateway, `get_embedding_provider` (amends 0003) | Accepted |
 | [0006](adr/0006-clock-policy.md) | Clock policy: user-local "today" for the study surface, UTC for quota and money | Accepted |
 | [0007](adr/0007-weak-spot-engine.md) | Weak-spot engine: per-week weakness score, daily "study tonight" plan, targeted generation in the worker | Accepted |
+| [0008](adr/0008-public-waitlist-surface.md) | A public, unauthenticated waitlist surface: landing page and `POST /api/waitlist` | Proposed |
 
 ## Rulings
 

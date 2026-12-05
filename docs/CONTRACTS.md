@@ -1000,11 +1000,11 @@ LOGIN_THROTTLE_UNAVAILABLE = Counter(
 | `read` | `login_throttle.apply_delay` could not read the failure count | login proceeds with no delay (fails open) |
 | `record` | `login_throttle.record_failure` could not count a failure | the failure is not counted (fails open) |
 | `clear` | `login_throttle.clear` could not reset the count | nothing visible |
-| `limit` | the rate limiter's store failed on an `/api/auth/` path | `503` with `Retry-After: 5` (fails closed) |
+| `limit` | the rate limiter's store failed on a fail-closed path (`FAIL_CLOSED_PREFIXES`: `/api/auth/`, and `/api/waitlist` per `api.waitlist v1`) | `503` with `Retry-After: 5` (fails closed) |
 
 Incremented once per occurrence, next to the existing `login_throttle_unavailable` and
 `rate_limit_store_down_failing_closed` log lines, which stay. The limiter's fail-open branch on
-non-auth paths is not counted here. Exported on `/metrics` from the default registry.
+every other path is not counted here. Exported on `/metrics` from the default registry.
 `services/app/tests/contracts/test_login_throttle_metrics_contract.py` checks the definition and
 drives each `action` against a store that raises.
 
@@ -1110,6 +1110,259 @@ the table through `derive_status`, checks the routes and the column, asserts tha
 `get_status` issues carries the caller's id and that the `quiz_attempts` branch filters on
 `quiz_attempts.user_id`, and that `set_checklist` and the `PATCH` route are keyed on the caller.
 
+### api.waitlist v1
+
+The open-beta waitlist: a public, unauthenticated submit and two admin routes (task BETA,
+`docs/strategy.md` §11; decided in [ADR 0008](adr/0008-public-waitlist-surface.md)). Provider:
+`backend` — `app/services/waitlist_service.py`, the routes (`app/api/waitlist.py`, or the admin
+pair in `app/api/admin.py`), `app/core/rate_limit.py`, `app/core/exceptions.py`, `app/config.py`;
+`data` — `models.waitlist-entries v1`. Consumers: `frontend` (landing page, admin waitlist tab),
+`qa` (BETA-05), `safety` (BETA-06), the operator (the auth proxy bypasses exactly the public reads
+and writes named here).
+
+| Method | Path | Caller | Body / query | Result |
+|---|---|---|---|---|
+| `POST` | `/api/waitlist` | none (public) | `WaitlistJoinRequest` | `202` `{"status": "received"}`; `422`; `429`; `503` |
+| `GET` | `/api/admin/waitlist` | `require_role("admin")` | `status`, `offset`, `limit` | `200` `WaitlistListResponse`; `422` |
+| `POST` | `/api/admin/waitlist/{entry_id}/invite` | `require_role("admin")` | `WaitlistInviteRequest` | `201` `WaitlistInviteResponse`; `400`; `404`; `409`; `422` |
+
+Nothing else is served under `/api/waitlist` or `/api/admin/waitlist`. No route deletes an entry
+(see `models.waitlist-entries v1`, Retention).
+
+**Beta status: reused, no new endpoint.** `GET /api/auth/config` is already public
+(`PUBLIC_BY_DESIGN` in `tests/unit/api/test_endpoint_authn_guard.py`) and already returns
+`registration_mode` (`"open"`, `"invite"` or `"closed"`) and `invite_required` in
+`AuthConfigResponse`. The landing page reads it unchanged: closed beta is
+`registration_mode != "open"`, and then the page shows the "Closed beta" marker and the waitlist
+form; under `"open"` it may offer sign-up instead (`frontend`'s choice). This contract adds no field
+to `AuthConfigResponse`. The auth proxy bypasses this one read alongside `POST /api/waitlist`, `/`
+and the SPA's static assets.
+
+**`POST /api/waitlist`.** `WaitlistJoinRequest` is a Pydantic model with
+`model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")`, so every string is trimmed
+**before** its length is checked, and an unknown field is `422`.
+
+| Field | Type | Required | Max (after trim) | Normalisation |
+|---|---|---|---|---|
+| `email` | `EmailStr` | yes | 254 | `app.core.utils.normalize_email` (trim, lowercase the whole address) |
+| `name` | `str \| None` | no | 100 | trimmed; `""` becomes `None` |
+| `institution` | `str \| None` | no | 200 | trimmed; `""` becomes `None` |
+| `field_of_study` | `str \| None` | no | 100 | trimmed; `""` becomes `None` |
+| `website` | `str \| None` | no | 200 | honeypot, see below |
+
+- **Honeypot.** The landing page renders `website` visually hidden, `aria-hidden="true"`,
+  `tabindex="-1"` and `autocomplete="off"`, so no person fills it. A non-empty value (after trim)
+  means a bot: nothing is written, and the response is the same `202` and body as every other
+  accepted submission, so the bot learns nothing. It is a schema field, not an unknown one, so it
+  never earns a `422`.
+- **One answer for new, duplicate and honeypot (no enumeration).** Every submission that passes
+  validation gets `202` with exactly the body `{"status": "received"}` and no field or header that
+  varies by outcome (`date` and `x-request-id` differ on every response, whatever the outcome). A caller cannot tell a new address from one already listed, already invited
+  or already registered.
+- **First write wins.** The service writes with one
+  `INSERT … ON CONFLICT (email) DO NOTHING RETURNING id`. A duplicate updates nothing, so a
+  stranger who knows someone's address cannot overwrite the name or institution that person gave.
+  New and duplicate are both one statement, so their latency does not differ by a query.
+- **Validation errors** are FastAPI's standard `422` `{"detail": [{"loc", "msg", "type", …}]}`:
+  missing or malformed `email`, a field over its maximum, an unknown field. Validation looks at the
+  request alone, never at stored rows, so a `422` says nothing about who is listed.
+- **Rate limit, per IP.** `@limiter.limit(lambda: settings.rate_limit_waitlist)` on the route, with
+  `settings.rate_limit_waitlist: str = "5/minute;30/hour"` (env `RATE_LIMIT_WAITLIST`), keyed on
+  `request.client.host` like every other limit (`slowapi.util.get_remote_address`, the address the
+  access log records). Every attempt that reaches the handler counts, whatever its outcome. Over
+  the limit the answer is `429` with the app-wide slowapi body
+  `{"error": "Rate limit exceeded: <limit>"}` and no `Retry-After` (the limiter's headers are off
+  app-wide; the page says "try again in a minute").
+- **Limiter store unreachable: fail closed.** `FAIL_CLOSED_PREFIXES` in `app/core/rate_limit.py`
+  becomes `("/api/auth/", "/api/waitlist")`, so an outage answers `503`
+  `{"detail": "Service temporarily unavailable. Please retry shortly."}` with `Retry-After: 5`
+  (the existing `RateLimiterUnavailableError` handler) and increments
+  `studyaio_login_throttle_unavailable_total{action="limit"}` (`core.login-throttle-metrics v1`).
+  Why closed: the route is public, writes a row for any internet caller, and has no account, no
+  captcha and no second throttle, so the per-IP limit is its only brake. Failing open would let a
+  flood write without bound for as long as the store is down. Failing closed costs a visitor a
+  retry of a non-critical form a few seconds later. `/api/auth/` already makes the same trade for
+  the same reason. `/api/admin/waitlist` does not match the prefix and keeps the fail-open default.
+- **Logging.** One structlog event per submission, `waitlist_submission`, with `outcome` only. No
+  log line in the route or the service carries the email, name, institution, field of study or
+  honeypot value, on any path, errors included; the access log keeps its usual method, path,
+  status and client address, never the body. `redact_emails` stays as defence in depth, not as the
+  mechanism. The client address is **not** stored in the table.
+
+**Metrics** (defined in `app/services/waitlist_service.py`, default registry, exported on
+`/metrics`; label values are exactly the listed literals, never an address or an id):
+
+| Metric | Type | Labels | When |
+|---|---|---|---|
+| `studyaio_waitlist_submissions_total` | Counter | `outcome` ∈ `WAITLIST_SUBMIT_OUTCOMES` | once per `submit` call |
+| `studyaio_waitlist_submit_seconds` | Histogram | none | once per `submit` call, wall time of the call |
+| `studyaio_waitlist_invites_total` | Counter | `outcome` ∈ `WAITLIST_INVITE_OUTCOMES` | once per admin invite that reaches the service (`404` and `422` are not counted) |
+
+**`GET /api/admin/waitlist`.** Query `status: Literal["waiting", "invited"] | None = None`,
+`offset: int = 0` (`ge=0`), `limit: int = 50` (`ge=1, le=100`); anything else is `422`. Ordered
+oldest first, `created_at ASC, id ASC`: a queue is served in arrival order. Response
+`WaitlistListResponse = {entries: list[WaitlistEntryResponse], total: int, offset: int, limit: int}`,
+where `total` counts every row matching the filter. `WaitlistEntryResponse` is exactly:
+
+| Field | Type | Source |
+|---|---|---|
+| `id` | `str` | `waitlist_entries.id` |
+| `email` | `str` | the normalised address |
+| `name` | `str \| None` | |
+| `institution` | `str \| None` | |
+| `field_of_study` | `str \| None` | |
+| `status` | `str` | `waiting` or `invited` |
+| `invite_id` | `str \| None` | FK to `invite_codes.id` |
+| `invited_at` | `datetime \| None` | |
+| `invite_accepted_at` | `datetime \| None` | `invite_codes.accepted_at` of the linked invite (the person registered) |
+| `created_at` | `datetime` | |
+
+Admins see the email and name; nobody else does, and no other route returns a waitlist row.
+
+**`POST /api/admin/waitlist/{entry_id}/invite`.** Body `WaitlistInviteRequest =
+{expires_in_days: int | None = Field(default=14, ge=1, le=365), note: str | None =
+Field(default=None, max_length=200)}`, the bounds of `InviteSendRequest`; the address is the
+entry's, never the body's. The service locks the entry (`SELECT … FOR UPDATE`), refuses one that is
+not `waiting`, mints the invite through **`invite_service.create_email_invite`** (called as a module
+attribute, `created_by` = the admin's id, `email` = the entry's) and sets `status = "invited"`,
+`invite_id = minted.invite.id`, `invited_at = now`, all in the request's transaction. The route then
+does what `POST /api/admin/invites/send` does: builds
+`{app_base_url}/register?invite=<quote_plus(raw_token)>`, **commits before sending**, calls
+`email_service.send_invite`, calls `invite_service.mark_invite_sent` and commits again only when
+the send succeeded, and never fails the request over email.
+
+- `201` `WaitlistInviteResponse = {entry: WaitlistEntryResponse, invite: InviteResponse,
+  invite_url: str, email_sent: bool}`, with `InviteResponse` the existing admin schema.
+  `invite_url` is returned whether or not the email went out, so the admin can pass it on by hand;
+  this response is the only time the raw token exists.
+- **Email failure** is still `201`, with `email_sent: false`. The invite and the entry's `invited`
+  status are kept, `invite_codes.sent_at` stays NULL, the log line is
+  `invite_email_delivery_failed` with `invite_id` only, and the counter is
+  `studyaio_waitlist_invites_total{outcome="not_sent"}`. A sent one counts `outcome="sent"`.
+- **Second call (idempotency).** An entry whose status is `invited` is refused **`409`** with the
+  top-level body `{"detail": "This waitlist entry has already been invited.", "code":
+  "waitlist_already_invited", "invite_id": <str | null>}`, and no invite is minted. The first link
+  cannot be shown again (only its hash is stored); to reissue it the admin uses the existing
+  `POST /api/admin/invites/{invite_id}/resend`. Two concurrent calls serialise on the row lock, so
+  exactly one mints. Counted `outcome="already_invited"`.
+- `404` `{"detail": "Waitlist entry not found"}` for an unknown id. `400` with the message for an
+  `InviteError` from the invite service. `401`/`403` from `require_role("admin")`.
+- Logs: `waitlist_invited` with `entry_id` and `invite_id`; never the address, the token or the URL.
+
+```python
+WAITLIST_STATUSES = ("waiting", "invited")
+WAITLIST_SUBMIT_OUTCOMES = ("created", "duplicate", "honeypot")
+WAITLIST_INVITE_OUTCOMES = ("sent", "not_sent", "already_invited")
+WAITLIST_ACCEPTED_BODY = {"status": "received"}
+WAITLIST_HONEYPOT_FIELD = "website"
+WAITLIST_EMAIL_MAX = 254
+WAITLIST_NAME_MAX = 100
+WAITLIST_INSTITUTION_MAX = 200
+WAITLIST_FIELD_OF_STUDY_MAX = 100
+
+
+@dataclass(frozen=True)
+class WaitlistInvite:
+    entry: WaitlistEntry
+    minted: MintedInvite
+
+
+async def submit(
+    session: AsyncSession,
+    *,
+    email: str,
+    name: str | None = None,
+    institution: str | None = None,
+    field_of_study: str | None = None,
+    honeypot: str | None = None,
+) -> str: ...
+
+
+async def list_entries(
+    session: AsyncSession,
+    *,
+    status: str | None = None,
+    offset: int = 0,
+    limit: int = 50,
+) -> tuple[list[WaitlistEntry], int]: ...
+
+
+async def invite_entry(
+    session: AsyncSession,
+    entry_id: str,
+    *,
+    created_by: str,
+    expires_in_days: int | None = 14,
+    note: str | None = None,
+) -> WaitlistInvite | None: ...
+```
+
+- `submit` receives the validated values as keywords, `website` passed as `honeypot`; the route
+  calls it for every valid request, honeypot hits included, so each one is counted. It normalises `email` with `normalize_email` again
+  (defence against a caller that skips the schema), maps blank optionals to `None`, returns
+  `"honeypot"` without touching the session when `honeypot` is non-blank, and otherwise returns
+  `"created"` or `"duplicate"` from the single `ON CONFLICT DO NOTHING` insert. It does not commit;
+  the route does.
+- `list_entries` loads each entry's linked invite with it (for `invite_accepted_at`) and returns the
+  page and the filtered total.
+- `invite_entry` returns `None` for an unknown id and raises
+  `app.core.exceptions.WaitlistAlreadyInvitedError(invite_id: str | None)` (a `StudyAIOError`
+  carrying an `invite_id` attribute) for an entry that is not `waiting`. The route maps it to the
+  `409` above; it must not reach the generic `StudyAIOError` `500` handler.
+- The routes import the service as a module (`from app.services import waitlist_service`), so tests
+  patch `app.services.waitlist_service.<fn>`, as the other routers do.
+
+`services/app/tests/contracts/test_waitlist_contract.py` compares the block with the source; checks
+the route table and each route's caller; drives the public route for the identical answer, the
+normalisation, the limits, the honeypot, the `429` and log silence; drives the service for the
+single `ON CONFLICT DO NOTHING` insert, the row lock and the reuse of `create_email_invite`; drives
+the admin routes for the response shapes and the `409`; and pins the fail-closed prefix, the config
+default and the three metrics.
+
+### models.waitlist-entries v1
+
+The table behind `api.waitlist v1`. Provider: `data` — `app/models/waitlist_entry.py`
+(`WaitlistEntry`, registered in `app/models/__init__.py`) and one Alembic revision (up, down, up
+tested). Consumers: `backend` (`waitlist_service`, `account_service`), `safety`.
+
+| Column | Type | Null | Notes |
+|---|---|---|---|
+| `id` | `String(36)` | no | primary key, `default=generate_id` (UUID7) |
+| `email` | `String(255)` | no | normalised (`normalize_email`); unique index `ix_waitlist_entries_email` |
+| `name` | `String(100)` | yes | |
+| `institution` | `String(200)` | yes | |
+| `field_of_study` | `String(100)` | yes | |
+| `status` | `String(20)` | no | server default `'waiting'`; check constraint `ck_waitlist_entries_status`: `status IN ('waiting', 'invited')` |
+| `invite_id` | `String(36)` | yes | FK `invite_codes.id` `ON DELETE SET NULL`; index `ix_waitlist_entries_invite_id` |
+| `invited_at` | `DateTime(timezone=True)` | yes | set together with `status = 'invited'` |
+| `created_at` | `DateTime(timezone=True)` | no | |
+| `updated_at` | `DateTime(timezone=True)` | no | `onupdate` |
+
+Plus the index `ix_waitlist_entries_status_created_at` on `(status, created_at)` for the admin list,
+and a relationship `invite: Mapped["InviteCode | None"]` on the model. No `user_id`, no client
+address, no user agent, no free text beyond the three optional fields: the row holds what the
+visitor typed and our decision, nothing else. The email column is wider than the request's 254 to
+match `users.email` and `invite_codes.email`.
+
+**Not user-owned, and why floor 1 still holds.** An entry is written before any account exists and
+belongs to no user, so there is no `user_id` to scope on. Floor 1 governs *authenticated* endpoints
+returning or mutating *another user's* rows. The public route only inserts and answers a constant,
+so it returns no row at all; the only routes that read or change a row are admin-only
+(`require_role("admin")`), the same scope as `invite_codes`. The table's one foreign key points at
+`invite_codes`, itself unowned, so the schema closure in
+`tests/safety/_tenant.py::user_owned_tables` does not pull it in. In the same change as the model,
+`safety` adds `waitlist_entries` to `tests/safety/_tenant.py::UNOWNED_TABLES` and `backend` adds it
+to `account_service.GLOBAL_TABLES`, each with a comment naming this entry, or
+`test_floor1_every_table_is_classified` and the account-deletion classifier fail.
+
+**Retention.** An entry is kept after its invite is sent and after the person registers
+(`invite_accepted_at` is the funnel's record). Nothing in the application deletes a row: no route,
+beat task, CLI command or migration, and account deletion leaves it (`GLOBAL_TABLES`). An erasure
+request is served by the operator on the database for now. TODO(BETA): an admin delete route, and
+whether account deletion should also delete the entry carrying the same address, are open for the
+user; either is a new version of this entry. If the linked invite row is ever deleted, `invite_id`
+becomes NULL and the status stays `invited`.
+
 ## Change log
 
 The `Contract` column holds the name from that contract's `###` heading in Current.
@@ -1147,3 +1400,6 @@ The `Contract` column holds the name from that contract's `###` heading in Curre
 | 2026-10-16 | models.secrets-at-rest | v2 | OAuth sign-in tokens are not stored (`safety` R1): `create_or_link_oauth` loses its `access_token`/`refresh_token` parameters, the link branch writes NULL and the known-identity branch writes `None`, Google's authorize URL drops `access_type=offline`; one revision nulls both columns (no row deleted, no other column changed; downgrade cannot restore them). The columns stay, `EncryptedText` and always NULL, for one release because `deploy.sh` migrates while the old api serves; v3 drops them with the rotation and floor-2 entries. Contract test written red. | M34-S2-SEC-013 |
 | 2026-10-16 | models.telegram-pairing-code | v1 | New contract, recorded before implementation (`safety` R3): `telegram_links.link_token` holds `hash_magic_link_token(code)` (64 hex, same column), looked up by digest in SQL, never logged; the revision invalidates every unused code (NULL) in both directions rather than hashing in place, since the codes never expire and their plaintext is in existing dumps. Contract test written red. | M34-S2-SEC-014 |
 | 2026-11-02 | api.onboarding | v1 | The `quiz_attempts` branch of `check_in_done` filters on `quiz_attempts.user_id == caller` directly, now that the column exists; the scope through `courses.user_id` is retired. The contract test requires that predicate as a top-level `AND` term, so a join to `courses` or an `OR` does not pass. No interface change. | M35-R010-02 |
+| 2026-12-05 | api.waitlist | v1 | New contract, recorded before implementation (ADR 0008, Proposed): public `POST /api/waitlist` (202 `{"status": "received"}` for new, duplicate and honeypot alike; `website` honeypot; `ON CONFLICT DO NOTHING`, first write wins; `5/minute;30/hour` per IP, fails closed), beta status read from the existing `GET /api/auth/config`, admin list and invite through `create_email_invite` (409 on a second invite). Contract test written red. | BETA-01 |
+| 2026-12-05 | models.waitlist-entries | v1 | New contract, recorded before implementation: `waitlist_entries`, unique normalised email, `waiting`/`invited`, invite FK `ON DELETE SET NULL`, no `user_id` (unowned, admin-scoped), kept indefinitely pending a user decision on deletion. Contract test written red. | BETA-01 |
+| 2026-12-05 | core.login-throttle-metrics | v1 | `action="limit"` covers every fail-closed limiter path, now `/api/auth/` and `/api/waitlist`. The code already counts any `FAIL_CLOSED_PREFIXES` path; no interface change. | BETA-01 |
