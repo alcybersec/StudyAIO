@@ -612,6 +612,9 @@ conditions in item 9.
 
 > **Superseded in outcome by the user ruling of 2026-12-05 (BETA-06c, below): the funnel stays closed.**
 > Neither Tier F nor Tier A is opened. The review below stands as the record of what opening would need.
+> Findings F1-F4 and the advisories A1 (reset cooldown), A2 (login password ceiling) and A3 (secure-cookie
+> startup check) are **resolved by BETA-08** (BETA-06c item 6); `/api/auth/oauth/*` stays behind the proxy
+> regardless.
 
 On 2026-12-05 the user chose to open the sign-up funnel past the auth proxy, so that people invited from the
 waitlist can register. This resolves BETA-06 finding 10(a). It makes the app's own authentication the internet
@@ -788,10 +791,9 @@ amendment (c). Pins: `services/app/tests/safety/test_beta_public_surface.py`. Ve
    waits on mail), F3 (OAuth sign-up ignores `REGISTRATION_MODE`), F4 (admin routes require MFA,
    `ADMIN_REQUIRE_MFA`, default true), A1 (forgot-password per-recipient cooldown), A2 (consistent
    password length bounds, including `LoginRequest.password`) and A3 (refuse to start with an `https`
-   base URL and insecure cookies) are being implemented as defence in depth, so the proxy is not the
-   only control on login, reset and admin access. The four strict xfails in
-   `test_beta07_signup_funnel.py` stay until BETA-08 lands and `safety` has reviewed it; when a fix
-   lands its xfail turns into an XPASS failure, which is the cue to remove it in that review.
+   base URL and insecure cookies) are implemented as defence in depth, so the proxy is not the
+   only control on login, reset and admin access. BETA-08 landed on the branch the same day; its
+   review is item 6.
 4. **Public-surface delta: `POST /api/waitlist/removal-requests`.** Unauthenticated, past the proxy,
    classified in `PROXY_BYPASS_ROUTES` as an exact path, POST only (pinned: a GET would let a link or
    a crawler file requests).
@@ -828,3 +830,42 @@ amendment (c). Pins: `services/app/tests/safety/test_beta_public_surface.py`. Ve
    keeps real visitors off the waitlist for up to a day. Accepted: it loses no data, and the operator
    can raise the setting. The proxy-side /64 limit in BETA-06 item 9 becomes defence in depth rather
    than a condition.
+6. **BETA-08 reviewed: BETA-07 F1-F4 and A1-A3 resolved.** Reviewed at `0d9ccee`. The four strict
+   xfails in `test_beta07_signup_funnel.py` XPASSed and are replaced by behavioural pins; every pin
+   below was watched failing with its fix reverted.
+   - **F1, resolved.** `authenticate_user` runs one Argon2id verify on every path: against the
+     stored hash, or against a per-process dummy hash for an unknown address or a password-less
+     account, which is then refused whatever the verify returns. Pinned for both branches.
+   - **F2, resolved.** `forgot_password` mints the token, commits, then queues the mail with
+     `BackgroundTasks`; no SMTP send is awaited in the handler. Delivery failures are logged, never
+     raised.
+   - **F3, resolved.** `create_or_link_oauth` raises `RegistrationClosedError` before creating a user
+     unless `REGISTRATION_MODE=open`; `invite` mode refuses too, since a redirect carries no invite.
+     Known identities and existing password-less accounts are unaffected. Pinned for `invite` and
+     `closed`: no row is added.
+   - **F4, resolved.** `require_role("admin")` raises `MfaRequiredError` (403, `code: mfa_required`)
+     for an admin without MFA, behind `ADMIN_REQUIRE_MFA`, default true (pinned), except in
+     `SINGLE_USER_MODE`. [operator] Enrol MFA on every admin account before deploying BETA-08, or
+     the admin panel locks them out until they do (enrolment is a Tier A Settings call and still works).
+   - **A1, resolved.** Forgot-password takes a per-recipient slot first: `SET NX EX 300` on
+     `reset_cooldown:` plus an HMAC-SHA256 of the normalised address, keyed with the JWT secret, so
+     the store never holds the address. A request inside the window answers the same 202 and body,
+     mints no token and sends no mail (pinned). A store outage fails open, counted on
+     `studyaio_login_throttle_unavailable_total{action="limit"}`; the route's per-address `3/minute`
+     still applies and fails closed.
+   - **A2, resolved.** `LoginRequest.password` is capped at 128, the same ceiling as register, reset
+     and change-password (pinned at 128 and 129).
+   - **A3, resolved.** `check_cookie_secure()` runs in the lifespan startup and refuses to start when
+     `APP_BASE_URL` is `https` (any case) and `COOKIE_SECURE` is false (pinned, and pinned as called).
+   - **New counter, floor 2.** `studyaio_auth_hardening_total{outcome}` (`app/core/auth_metrics.py`).
+     The only label is `outcome`, an existing allowed name, and every `.labels(...)` site passes a
+     literal from the closed set `login_dummy_verify`, `reset_cooldown_suppressed`,
+     `oauth_signup_refused`, `oauth_link_refused`, `admin_mfa_required`. The generic
+     `test_floor2_metrics_labels.py` already covers it (allowed label, value a literal or the
+     reviewed local `outcome`); a specific pin in `test_beta07_signup_funnel.py` also holds the
+     closed set and that every outcome is in use. No address, user id or provider text.
+   - **Still closed, by ruling, not by these conditions.** BETA-07's code conditions C1 and C2 are
+     met, and F3 is fixed, but the funnel stays behind the proxy (item 1). `/api/auth/oauth/*` in
+     particular stays behind the proxy as defence in depth (ADR 0008 amendment (c)), and C3-C7 remain
+     the operator's conditions should the funnel ever be reopened for review. A fixed F3 does not open
+     OAuth by itself; leave the OAuth client ids unset while it is closed.
