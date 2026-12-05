@@ -181,6 +181,10 @@ class Settings(BaseSettings):
     settings_encryption_key: SecretStr = SecretStr("")
     # "open" | "invite" | "closed" — gates POST /api/auth/register
     registration_mode: str = "open"
+    #: `require_role("admin")` answers 403 `mfa_required` for an admin with no
+    #: MFA enrolled (BETA-08 F4). `SINGLE_USER_MODE` is exempt: there the
+    #: caller is the default admin without signing in, so there is no factor.
+    admin_require_mfa: bool = True
 
     #: Rate-limit counters live in Redis so every worker process shares them
     #: (SEC-10, GL#28). Empty means `redis_url`. On a Redis outage auth

@@ -143,7 +143,7 @@ reaching that branch already requires holding the token.
 
 ### `POST /api/auth/login`
 
-Authenticate with email and password. Rate limited: 5/minute. If MFA is enabled, `totp_code` is required.
+Authenticate with email and password. Rate limited: 5/minute. If MFA is enabled, `totp_code` is required. `password` is at most 128 characters (the same ceiling as register and change-password; longer is `422`). An unknown address, and an account with no password, cost one password verify like any other, so response time does not reveal which addresses have accounts.
 
 **Body** `LoginRequest`
 **Response** `200` `UserProfileResponse` + Set-Cookie | `401` invalid credentials | `403` MFA code required/invalid
@@ -193,7 +193,7 @@ the caller to `/login` with an explanation. The UI redirects to
 Request password reset. Mints a one-hour, single-use token and emails a link to
 `{APP_BASE_URL}/reset-password?token=…`. Always returns 202 — whether or not the
 address belongs to an account, and whether or not the mail server accepted the
-message — so it cannot be used to enumerate users. Rate limited: 3/minute.
+message — so it cannot be used to enumerate users. Rate limited: 3/minute. The mail is sent after the response, so timing does not reveal whether the account exists. Each address also has a silent cooldown of one reset mail per 5 minutes: a repeat request inside the window gets the same 202 and sends nothing.
 
 Requires `SMTP_HOST` + `SMTP_FROM_EMAIL` to actually deliver; see
 `docs/deployment.md` § Transactional Email for the log lines that tell you what
@@ -262,6 +262,8 @@ Start an OAuth login. Generates a CSRF state token, stores it in Redis for 10 mi
 ### `GET /api/auth/oauth/{provider}/callback`
 
 Provider callback. Validates the state token, exchanges the code for an access token, fetches user info, creates or links the account (filling in the avatar if missing), sets auth cookies, and redirects to `/`.
+
+Signing in with an identity already linked, or linking to an existing account with no password, works in every `REGISTRATION_MODE`. **Creating a new account** follows `REGISTRATION_MODE` like `POST /register`: unless it is `open`, a new identity with no existing user is refused. A redirect cannot carry an invite code, so in `invite` mode invitees register with their invite link. The refusal is the same `302` to `/login?error=oauth_failed` as a provider error, and so is the refusal to link to an account protected by a password: `oauth_account_exists` is no longer returned, so the response cannot be used to find out which addresses have accounts.
 
 **Query** `code`, `state` — or `error` when the user declines
 
@@ -2035,7 +2037,7 @@ Handle Stripe webhook events (subscription created/updated/deleted). Verified vi
 
 ## Admin
 
-Requires `admin` role.
+Requires `admin` role. Unless `SINGLE_USER_MODE` is on or `ADMIN_REQUIRE_MFA=false`, the admin must also have MFA enrolled: every route here (and any other `require_role("admin")` route) answers `403` `{ "detail": "Enrol MFA to use admin features", "code": "mfa_required" }` until they do. `ADMIN_REQUIRE_MFA` defaults to true.
 
 ### `GET /api/admin/users`
 

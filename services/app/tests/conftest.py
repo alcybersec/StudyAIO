@@ -150,6 +150,7 @@ def default_test_user(make_user):
         username="admin",
         role="admin",
         tier="pro",
+        mfa_enabled=True,  # admin routes need an enrolled admin (BETA-08 F4)
     )
 
 

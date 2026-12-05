@@ -9,9 +9,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.auth import ACCESS_TOKEN_COOKIE, decode_token, is_token_invalidated
+from app.core.auth_metrics import AUTH_HARDENING_TOTAL
 from app.core.constants import DEFAULT_ADMIN_ID
 from app.core.database import get_session
-from app.core.exceptions import AuthenticationError, AuthorizationError, SessionRevokedError
+from app.core.exceptions import (
+    AuthenticationError,
+    AuthorizationError,
+    MfaRequiredError,
+    SessionRevokedError,
+)
 from app.models.user import User
 from app.services import consent_service, settings_service, user_service
 
@@ -201,6 +207,16 @@ def require_role(*allowed_roles: str) -> Callable:
             raise AuthorizationError(
                 f"Role '{user.role}' is not authorized. Required: {', '.join(allowed_roles)}"
             )
+        # BETA-08 F4: admin power needs a second factor. Single-user mode has
+        # no sign-in at all, so there is nothing to enrol there.
+        if (
+            "admin" in allowed_roles
+            and settings.admin_require_mfa
+            and not settings.single_user_mode
+            and not user.mfa_enabled
+        ):
+            AUTH_HARDENING_TOTAL.labels(outcome="admin_mfa_required").inc()
+            raise MfaRequiredError()
         return user
 
     return _check_role

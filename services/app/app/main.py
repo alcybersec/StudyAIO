@@ -63,6 +63,7 @@ from app.core.exceptions import (
     GlobalCeilingError,
     InviteError,
     LastAdminError,
+    MfaRequiredError,
     ProviderCredentialError,
     QuotaExceededError,
     RateLimiterUnavailableError,
@@ -200,6 +201,19 @@ def check_single_user_mode() -> None:
     )
 
 
+def check_cookie_secure() -> None:
+    """Refuse to start behind an https base URL with non-Secure auth cookies.
+
+    Raises:
+        RuntimeError: `APP_BASE_URL` starts with https and `COOKIE_SECURE` is false.
+    """
+    if settings.app_base_url.strip().lower().startswith("https") and not settings.cookie_secure:
+        raise RuntimeError(
+            "FATAL: APP_BASE_URL is https but COOKIE_SECURE is false, so the session "
+            "cookies would be sent without the Secure attribute. Set COOKIE_SECURE=true."
+        )
+
+
 def warn_if_proxy_headers_untrusted() -> None:
     """Warn when the app is behind a proxy it has not been told to trust.
 
@@ -309,6 +323,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
 
     check_single_user_mode()
+    check_cookie_secure()
     secret_box.check_startup()
     warn_if_proxy_headers_untrusted()
     warn_if_embedding_provider_unavailable()
@@ -473,6 +488,12 @@ async def ai_consent_required_handler(
             "consent_version": settings.ai_consent_version,
         },
     )
+
+
+@app.exception_handler(MfaRequiredError)
+async def mfa_required_handler(request: Request, exc: MfaRequiredError) -> JSONResponse:
+    """Handle an admin without MFA with 403 and a stable machine code."""
+    return JSONResponse(status_code=403, content={"detail": str(exc), "code": "mfa_required"})
 
 
 @app.exception_handler(AuthorizationError)

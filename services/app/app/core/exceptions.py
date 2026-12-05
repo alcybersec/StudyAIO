@@ -106,6 +106,17 @@ class AiConsentRequiredError(AuthorizationError):
         super().__init__(message)
 
 
+class MfaRequiredError(AuthorizationError):
+    """Raised when an admin without MFA enrolled calls an admin-only route.
+
+    Mapped to 403 with ``code: mfa_required`` so the client can send the admin
+    to MFA setup (BETA-08 F4).
+    """
+
+    def __init__(self, message: str = "Enrol MFA to use admin features"):
+        super().__init__(message)
+
+
 class OAuthEmailUnverifiedError(AuthenticationError):
     """Raised when an OAuth provider will not vouch for the identity's email.
 

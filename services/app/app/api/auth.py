@@ -1,7 +1,7 @@
 """Authentication API endpoints."""
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,7 +27,7 @@ from app.api.auth_schemas import (
 )
 from app.api.deps import get_current_user, get_current_user_or_default
 from app.config import settings
-from app.core import login_throttle
+from app.core import login_throttle, reset_cooldown
 from app.core.auth import (
     ACCESS_TOKEN_COOKIE,
     MFA_PENDING_COOKIE,
@@ -408,27 +408,43 @@ async def change_password(
     return SessionEndedResponse(detail="Password changed; please sign in again")
 
 
+_FORGOT_PASSWORD_DETAIL = "If an account exists with that email, a reset link has been sent"
+
+
+async def _deliver_reset_in_background(email: str, raw_token: str) -> None:
+    """Send the reset mail after the response. Failures are logged, never raised."""
+    try:
+        await user_service.deliver_password_reset(email, raw_token)
+    except Exception:
+        logger.warning("password_reset_delivery_failed", exc_info=True)
+
+
 @router.post("/forgot-password", status_code=202)
 @limiter.limit(lambda: "3/minute")
 async def forgot_password(
     request: Request,
     body: ForgotPasswordRequest,
+    background: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, str]:
-    """Request a password reset email. Always returns 202 (no email leak)."""
+    """Request a password reset email. Always returns 202 (no email leak).
+
+    One mail per address per five minutes, enforced silently (BETA-08 A1): a
+    second request inside the window answers the same 202 and does nothing.
+    """
+    if not await reset_cooldown.claim(body.email):
+        return {"detail": _FORGOT_PASSWORD_DETAIL}
+
     minted = await user_service.request_password_reset(session, body.email)
     await session.commit()
 
     # Deliver after the commit so the link can never arrive before its token is
-    # durable. Failures are swallowed — the response must look identical whether
-    # or not the account exists, and a dead mail server is not the caller's problem.
+    # durable, and after the response, so SMTP latency cannot tell a stranger
+    # whether the account exists (BETA-08 F2).
     if minted is not None:
-        try:
-            await user_service.deliver_password_reset(body.email, minted.raw_token)
-        except Exception:
-            logger.warning("password_reset_delivery_failed", exc_info=True)
+        background.add_task(_deliver_reset_in_background, body.email, minted.raw_token)
 
-    return {"detail": "If an account exists with that email, a reset link has been sent"}
+    return {"detail": _FORGOT_PASSWORD_DETAIL}
 
 
 @router.post("/reset-password")
@@ -662,11 +678,13 @@ async def oauth_callback(
     except OAuthEmailUnverifiedError:
         logger.warning("oauth_email_unverified", provider=provider)
         return _oauth_failure_redirect("oauth_email_unverified")
-    except OAuthAccountLinkRequiredError:
-        # Not a failure of the OAuth flow -- a deliberate refusal to link. The
-        # user has an account; they need to reach it with their password.
-        logger.warning("oauth_link_requires_password", provider=provider)
-        return _oauth_failure_redirect("oauth_account_exists")
+    except (OAuthAccountLinkRequiredError, RegistrationClosedError):
+        # One generic outcome for "no account and sign-up is not open" and for
+        # "an account with a password holds this address": telling them apart
+        # would let a stranger probe which addresses are registered (BETA-08
+        # F3). The refusal is logged and counted server-side.
+        logger.warning("oauth_refused", provider=provider)
+        return _oauth_failure_redirect("oauth_failed")
     except HTTPException:
         raise
     except Exception:
