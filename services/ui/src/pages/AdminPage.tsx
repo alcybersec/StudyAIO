@@ -22,6 +22,7 @@ import {
 import { toast } from 'sonner'
 import type { AdminUser } from '../types'
 import { InvitePanel } from '../components/admin/InvitePanel'
+import { WaitlistPanel } from '../components/admin/WaitlistPanel'
 import { AddUserForm } from '../components/admin/AddUserForm'
 import { UserRowActions } from '../components/admin/UserRowActions'
 import { BetaFunnel } from '../components/admin/BetaFunnel'
@@ -363,6 +364,8 @@ export function AdminPage() {
       <RetentionPanel />
 
       <InvitePanel />
+
+      <WaitlistPanel />
 
       <div className="bg-surface-1 rounded-xl border border-border">
         <div className="flex flex-wrap items-center gap-3 p-4 border-b border-border">
