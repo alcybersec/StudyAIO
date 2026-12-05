@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 import { Badge, ThemeToggle } from '../components/ui'
 import { WaitlistForm } from '../components/landing/WaitlistForm'
+import { RemovalRequestForm } from '../components/landing/RemovalRequestForm'
 import { Features, HowItWorks } from '../components/landing/LandingSections'
 import { useAuth } from '../hooks/useAuth'
 
@@ -131,10 +132,13 @@ export function LandingPage() {
             </div>
             <p className="mt-4 text-xs text-text-faint">
               {t(
-                'We store only what you enter here. We use it to invite you to the open beta and for nothing else. To have your entry removed, contact us.',
+                'The waitlist stores only what you enter here. Our server and proxy logs also record your IP address and the time of your request, to prevent abuse.',
+              )}{' '}
+              {t(
+                'We use your details only to invite you to the open beta. To have your entry removed, use the form below.',
               )}
-              {/* TODO(BETA-04): add the privacy contact address here once the operator names one. */}
             </p>
+            <RemovalRequestForm />
           </section>
         )}
       </main>

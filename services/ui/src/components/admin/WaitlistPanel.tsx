@@ -32,6 +32,7 @@ export function WaitlistPanel() {
   const { t } = useTranslation()
 
   const [status, setStatus] = useState<'all' | 'waiting' | 'invited'>('all')
+  const [removal, setRemoval] = useState<'any' | 'requested' | 'none'>('any')
   const [page, setPage] = useState(0)
   const [pendingDelete, setPendingDelete] = useState<WaitlistEntry | null>(null)
   // The raw invite link exists only in this response; keep it on screen.
@@ -39,6 +40,7 @@ export function WaitlistPanel() {
 
   const { data, isLoading, isError, refetch } = useAdminWaitlist({
     status: status === 'all' ? undefined : status,
+    removal_requested: removal === 'any' ? undefined : removal === 'requested',
     offset: page * PAGE_SIZE,
     limit: PAGE_SIZE,
   })
@@ -106,6 +108,20 @@ export function WaitlistPanel() {
             setPage(0)
           }}
         />
+        <Select
+          className="w-44"
+          label={t('Removal filter')}
+          options={[
+            { value: 'any', label: t('Any removal state') },
+            { value: 'requested', label: t('Removal requested') },
+            { value: 'none', label: t('No removal request') },
+          ]}
+          value={removal}
+          onValueChange={(v) => {
+            setRemoval(v as typeof removal)
+            setPage(0)
+          }}
+        />
       </div>
 
       {lastInvite && (
@@ -150,6 +166,15 @@ export function WaitlistPanel() {
                     <Badge variant={entry.status === 'invited' ? 'success' : 'default'}>
                       {entry.status === 'invited' ? t('Invited') : t('Waiting')}
                     </Badge>
+                    {entry.removal_requested_at && (
+                      <div className="mt-1">
+                        <Badge variant="warning">
+                          {t('Removal requested {{date}}', {
+                            date: new Date(entry.removal_requested_at).toLocaleDateString(),
+                          })}
+                        </Badge>
+                      </div>
+                    )}
                   </TCell>
                   <TCell>
                     <div className="flex items-center gap-1">

@@ -40,7 +40,7 @@ function SuccessNotice() {
 /** Map a failed submission to one sentence a visitor can act on. */
 function submitErrorMessage(err: unknown, t: (key: string) => string): string {
   if (err instanceof RateLimitError || (err instanceof AppApiError && err.status === 429)) {
-    return t('Too many attempts. Please wait a minute and try again.')
+    return t("We're getting a lot of requests right now. Please try again later.")
   }
   if (err instanceof AppApiError && err.status === 503) {
     return t('The waitlist is briefly unavailable. Please try again in a few seconds.')

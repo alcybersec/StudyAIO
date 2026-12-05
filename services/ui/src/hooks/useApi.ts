@@ -959,8 +959,13 @@ export function useJoinWaitlist() {
   return useMutation({ mutationFn: waitlistApi.join })
 }
 
+export function useRequestWaitlistRemoval() {
+  return useMutation({ mutationFn: waitlistApi.requestRemoval })
+}
+
 export function useAdminWaitlist(params?: {
   status?: 'waiting' | 'invited'
+  removal_requested?: boolean
   offset?: number
   limit?: number
 }) {

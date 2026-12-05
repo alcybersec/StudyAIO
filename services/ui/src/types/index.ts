@@ -1627,6 +1627,7 @@ export interface WaitlistEntry {
   invite_id: string | null
   invited_at: string | null
   invite_accepted_at: string | null
+  removal_requested_at: string | null
   created_at: string
 }
 
