@@ -329,9 +329,7 @@ def test_client_key_buckets_ipv6_by_slash64(host, key):
     assert waitlist_client_key(request) == key
 
 
-async def test_global_ceiling_trips_below_the_per_client_limit(
-    async_client, monkeypatch
-):
+async def test_global_ceiling_trips_below_the_per_client_limit(async_client, monkeypatch):
     """Three submits are under 5/minute per client; only the global 2/hour can stop the third."""
     from app.config import settings
     from app.core.rate_limit import limiter
