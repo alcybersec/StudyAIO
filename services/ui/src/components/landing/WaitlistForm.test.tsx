@@ -92,7 +92,7 @@ describe('WaitlistForm', () => {
   })
 
   it.each([
-    [429, { error: 'Rate limit exceeded: 5 per 1 minute' }, /wait a minute/i],
+    [429, { error: 'Rate limit exceeded: 5 per 1 minute' }, /lot of requests/i],
     [503, { detail: 'Service temporarily unavailable. Please retry shortly.' }, /briefly unavailable/i],
   ])('shows a friendly message for %i and keeps the form', async (status, body, text) => {
     reply(status, body)

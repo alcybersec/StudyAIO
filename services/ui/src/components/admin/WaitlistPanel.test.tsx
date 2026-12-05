@@ -38,6 +38,7 @@ const entry = (over: Record<string, unknown> = {}) => ({
   invite_id: null,
   invited_at: null,
   invite_accepted_at: null,
+  removal_requested_at: null,
   created_at: '2026-12-01T10:00:00Z',
   ...over,
 })
@@ -79,6 +80,35 @@ describe('WaitlistPanel', () => {
     withEntries([])
     rerender(<WaitlistPanel />)
     expect(screen.getByText('Nobody on the waitlist yet')).toBeInTheDocument()
+  })
+
+  it('badges an entry with a removal request', () => {
+    withEntries([
+      entry({ removal_requested_at: '2026-12-03T10:00:00Z' }),
+      entry({ id: 'w2', email: 'kim@example.com' }),
+    ])
+    render(<WaitlistPanel />)
+    expect(screen.getAllByText(/^Removal requested /)).toHaveLength(1)
+  })
+
+  it.each([
+    ['Removal requested', true],
+    ['No removal request', false],
+  ])('maps the "%s" filter to removal_requested=%s', async (label, expected) => {
+    withEntries([entry()])
+    const user = userEvent.setup()
+    render(<WaitlistPanel />)
+    await user.click(screen.getByLabelText('Removal filter'))
+    await user.click(await screen.findByRole('menuitemradio', { name: label }))
+    expect(mockList).toHaveBeenLastCalledWith(
+      expect.objectContaining({ removal_requested: expected, offset: 0 }),
+    )
+  })
+
+  it('leaves removal_requested unset by default', () => {
+    withEntries([entry()])
+    render(<WaitlistPanel />)
+    expect(mockList.mock.calls[0][0]?.removal_requested).toBeUndefined()
   })
 
   it('requests the next page and the status filter', async () => {
