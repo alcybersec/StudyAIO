@@ -47,6 +47,7 @@ def _tag() -> str:
 def _no_submit_throttle(monkeypatch):
     """The per-IP limit has its own tests; here every request shares one address."""
     monkeypatch.setattr(settings, "rate_limit_waitlist", "1000/minute")
+    monkeypatch.setattr(settings, "rate_limit_waitlist_removal", "1000/minute")
     limiter.reset()
     yield
     limiter.reset()
@@ -88,7 +89,7 @@ async def _admin(cleanup) -> User:
             tier="pro",
             is_active=True,
             email_verified=True,
-            mfa_enabled=False,
+            mfa_enabled=True,
         )
         session.add(user)
         await session.commit()
@@ -349,6 +350,105 @@ class TestDelete:
             await session.commit()
         (row,) = await _rows(entry.email)
         assert (row.status, row.invite_id) == ("invited", None)
+
+
+class TestRemovalRequest:
+    """`POST /api/waitlist/removal-requests` flags one row and always answers alike."""
+
+    URL = "/api/waitlist/removal-requests"
+
+    async def test_a_matching_entry_is_flagged_and_others_are_untouched(self, public, cleanup):
+        target = await _seed_entry(cleanup)
+        bystander = await _seed_entry(cleanup)
+
+        response = await public.post(self.URL, json={"email": target.email})
+
+        assert response.status_code == 202 and response.json() == ACCEPTED
+        (flagged,) = await _rows(target.email)
+        (other,) = await _rows(bystander.email)
+        assert flagged.removal_requested_at is not None
+        assert flagged.status == "waiting"
+        assert other.removal_requested_at is None
+
+    async def test_match_is_case_insensitive_on_the_address(self, public, cleanup):
+        target = await _seed_entry(cleanup)
+
+        response = await public.post(self.URL, json={"email": f"  {target.email.upper()} "})
+
+        assert response.status_code == 202
+        (row,) = await _rows(target.email)
+        assert row.removal_requested_at is not None
+
+    async def test_unknown_address_gets_the_identical_202_and_writes_nothing(self, public, cleanup):
+        known = await _seed_entry(cleanup)
+        ghost = f"wl-ghost-{_tag()}@example.com"
+        cleanup["emails"].append(ghost)
+
+        hit = await public.post(self.URL, json={"email": known.email})
+        miss = await public.post(self.URL, json={"email": ghost})
+
+        assert (miss.status_code, miss.json()) == (hit.status_code, hit.json()) == (202, ACCEPTED)
+        assert miss.headers.get("content-type") == hit.headers.get("content-type")
+        assert await _rows(ghost) == []
+
+    async def test_a_repeat_keeps_the_first_requests_time(self, public, cleanup):
+        target = await _seed_entry(cleanup)
+        await public.post(self.URL, json={"email": target.email})
+        (first,) = await _rows(target.email)
+
+        again = await public.post(self.URL, json={"email": target.email})
+
+        assert again.status_code == 202
+        (second,) = await _rows(target.email)
+        assert second.removal_requested_at == first.removal_requested_at
+
+    async def test_honeypot_hit_answers_202_and_flags_nothing(self, public, cleanup):
+        target = await _seed_entry(cleanup)
+
+        response = await public.post(self.URL, json={"email": target.email, "website": "http://x"})
+
+        assert response.status_code == 202 and response.json() == ACCEPTED
+        (row,) = await _rows(target.email)
+        assert row.removal_requested_at is None
+
+    async def test_invalid_email_is_422(self, public):
+        response = await public.post(self.URL, json={"email": "not-an-email"})
+        assert response.status_code == 422
+
+
+class TestAdminRemovalFilter:
+    async def _listed(self, client, cleanup, flag):
+        response = await client.get(
+            "/api/admin/waitlist", params={"removal_requested": flag, "limit": 100}
+        )
+        assert response.status_code == 200
+        mine = set(cleanup["emails"])
+        return {e["email"]: e for e in response.json()["entries"] if e["email"] in mine}
+
+    async def test_filter_true_false_and_absent_partition_the_rows(self, public, cleanup):
+        flagged = await _seed_entry(cleanup)
+        plain = await _seed_entry(cleanup)
+        await public.post("/api/waitlist/removal-requests", json={"email": flagged.email})
+        admin = await _admin(cleanup)
+
+        async with _admin_client(admin) as client:
+            only_flagged = await self._listed(client, cleanup, "true")
+            only_plain = await self._listed(client, cleanup, "false")
+            everything = (await client.get("/api/admin/waitlist", params={"limit": 100})).json()[
+                "entries"
+            ]
+
+        assert set(only_flagged) == {flagged.email}
+        assert only_flagged[flagged.email]["removal_requested_at"] is not None
+        assert set(only_plain) == {plain.email}
+        assert only_plain[plain.email]["removal_requested_at"] is None
+        assert {flagged.email, plain.email} <= {e["email"] for e in everything}
+
+    async def test_a_non_admin_cannot_use_the_filter(self, cleanup):
+        user = User(id=generate_id(), role="user", tier="free")
+        async with _admin_client(user) as client:
+            response = await client.get("/api/admin/waitlist", params={"removal_requested": "true"})
+        assert response.status_code in (401, 403)
 
 
 class TestAccountDeletion:

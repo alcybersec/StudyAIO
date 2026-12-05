@@ -197,7 +197,9 @@ class TestAccountDecisions:
             await _begin(client),
             userinfo=_userinfo(provider_user_id="attacker-g", email="victim@example.com"),
         )
-        assert resp.status_code == 302 and "oauth_account_exists" in resp.headers["location"]
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "/login?error=oauth_failed"
+        assert "oauth_account_exists" not in resp.headers["location"]  # no account-existence oracle
         assert ACCESS_TOKEN_COOKIE not in resp.cookies
         assert (
             await db_session.execute(select(OAuthAccount).where(OAuthAccount.user_id == victim.id))
@@ -221,6 +223,50 @@ class TestAccountDecisions:
             await db_session.execute(select(OAuthAccount).where(OAuthAccount.user_id == user.id))
         ).scalar_one()
         assert link.provider_user_id == "g-9"
+
+
+class TestOAuthRespectsRegistrationMode:
+    """BETA-08 F3: OAuth is a sign-up door and obeys REGISTRATION_MODE like /register."""
+
+    @pytest.mark.parametrize("mode", ["invite", "closed"])
+    async def test_new_identity_is_refused_and_no_user_row_is_created(
+        self, client_factory, providers, db_session, monkeypatch, mode
+    ):
+        monkeypatch.setattr("app.config.settings.registration_mode", mode)
+        client = client_factory()
+        resp = await _callback(client, await _begin(client))
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "/login?error=oauth_failed"
+        assert ACCESS_TOKEN_COOKIE not in resp.cookies
+        assert (
+            await db_session.execute(select(User).where(User.email == "new.person@example.com"))
+        ).first() is None
+        assert (
+            await db_session.execute(
+                select(OAuthAccount).where(OAuthAccount.provider_user_id == "g-1")
+            )
+        ).first() is None
+
+    async def test_open_mode_still_creates_the_user(
+        self, client_factory, providers, db_session, monkeypatch
+    ):
+        monkeypatch.setattr("app.config.settings.registration_mode", "open")
+        client = client_factory()
+        resp = await _callback(client, await _begin(client))
+        assert resp.status_code == 302 and ACCESS_TOKEN_COOKIE in resp.cookies
+        assert (
+            await db_session.execute(select(User).where(User.email == "new.person@example.com"))
+        ).scalar_one()
+
+    async def test_returning_identity_signs_in_even_when_registration_is_closed(
+        self, client_factory, providers, db_session, monkeypatch
+    ):
+        client = client_factory()
+        assert ACCESS_TOKEN_COOKIE in (await _callback(client, await _begin(client))).cookies
+        monkeypatch.setattr("app.config.settings.registration_mode", "closed")
+        again = client_factory()
+        resp = await _callback(again, await _begin(again))
+        assert resp.status_code == 302 and ACCESS_TOKEN_COOKIE in resp.cookies
 
 
 class TestTokensNotStored:

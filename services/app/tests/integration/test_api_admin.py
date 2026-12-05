@@ -20,7 +20,7 @@ pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 @pytest_asyncio.fixture(loop_scope="session")
 async def admin(make_user):
-    return await make_user(role="admin", tier="pro")
+    return await make_user(role="admin", tier="pro", mfa_enabled=True)
 
 
 @pytest_asyncio.fixture(loop_scope="session")
@@ -381,3 +381,33 @@ class TestInvites:
         resp = await client.post(f"/api/admin/invites/{shared['id']}/resend", json={})
         assert resp.status_code == 400
         assert (await client.post("/api/admin/invites/nope/resend", json={})).status_code == 404
+
+
+class TestAdminMfaGate:
+    """BETA-08 F4: admin routes need an enrolled second factor (outside single-user mode)."""
+
+    async def test_admin_without_mfa_is_refused_with_mfa_required(
+        self, client_factory, make_user, monkeypatch
+    ):
+        monkeypatch.setattr("app.config.settings.single_user_mode", False)
+        monkeypatch.setattr("app.config.settings.admin_require_mfa", True)
+        admin = await make_user(role="admin", tier="pro", mfa_enabled=False)
+        resp = await client_factory(admin).get("/api/admin/users")
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "mfa_required"
+
+    async def test_admin_with_mfa_succeeds(self, client_factory, make_user, monkeypatch):
+        monkeypatch.setattr("app.config.settings.single_user_mode", False)
+        monkeypatch.setattr("app.config.settings.admin_require_mfa", True)
+        admin = await make_user(role="admin", tier="pro", mfa_enabled=True)
+        resp = await client_factory(admin).get("/api/admin/users")
+        assert resp.status_code == 200
+
+    async def test_a_plain_user_still_gets_the_role_error_not_mfa_required(
+        self, client_factory, make_user, monkeypatch
+    ):
+        monkeypatch.setattr("app.config.settings.single_user_mode", False)
+        user = await make_user(role="user", mfa_enabled=False)
+        resp = await client_factory(user).get("/api/admin/users")
+        assert resp.status_code == 403
+        assert resp.json().get("code") != "mfa_required"

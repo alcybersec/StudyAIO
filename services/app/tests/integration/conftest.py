@@ -367,6 +367,7 @@ async def make_user(db_session):
         email_verified: bool = True,
         is_active: bool = True,
         consented: bool = True,
+        mfa_enabled: bool = False,
         created_at: datetime | None = None,
     ) -> User:
         uid = generate_id()
@@ -379,7 +380,7 @@ async def make_user(db_session):
             tier=tier,
             is_active=is_active,
             email_verified=email_verified,
-            mfa_enabled=False,
+            mfa_enabled=mfa_enabled,
             # AI-spending routes are 403 without consent (GL#38); pass
             # consented=False to exercise the gate.
             ai_processing_consent_at=datetime.now(UTC) if consented else None,
