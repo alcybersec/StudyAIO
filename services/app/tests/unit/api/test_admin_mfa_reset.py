@@ -83,7 +83,13 @@ async def admin_client(mock_session):
     from app.core.rate_limit import limiter
     from app.main import app
 
-    admin = _make_user(id="admin-001", email="admin@example.com", username="admin", role="admin")
+    admin = _make_user(
+        id="admin-001",
+        email="admin@example.com",
+        username="admin",
+        role="admin",
+        mfa_enabled=True,  # require_role("admin") needs an enrolled admin (BETA-08 F4)
+    )
 
     async def override_session():
         yield mock_session

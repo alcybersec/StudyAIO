@@ -46,5 +46,7 @@
   "{{count}} messages will be permanently deleted_one": "{{count}} message will be permanently deleted",
   "{{count}} messages will be permanently deleted_other": "{{count}} messages will be permanently deleted",
   "{{count}} processing_one": "{{count}} file processing",
-  "{{count}} processing_other": "{{count}} files processing"
+  "{{count}} processing_other": "{{count}} files processing",
+  "{{count}} total_one": "{{count}} total",
+  "{{count}} total_other": "{{count}} total"
 }

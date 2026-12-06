@@ -69,6 +69,35 @@ Public endpoint (no auth required). Returns auth configuration for the frontend.
 `invite_required` is a convenience flag for the sign-up form — it is `true` exactly
 when the mode is `invite`. The gate itself is enforced server-side on
 `POST /api/auth/register`; this endpoint only tells the frontend what to render.
+The public landing page shows "Closed beta" whenever `registration_mode` is not `open`.
+
+### `POST /api/waitlist`
+
+Public endpoint (no auth required). Join the open-beta waitlist (contract `api.waitlist v1`, ADR 0008).
+
+**Body** `{ email: string (≤254), name?: string (≤100), institution?: string (≤200), field_of_study?: string (≤100), website?: string }`
+— unknown fields are rejected; `website` is a honeypot and must be left empty.
+
+**Response** `202` `{ "status": "received" }` — the same for a new email, an email already on the list,
+and a honeypot hit, so the endpoint cannot be used to check who has signed up
+**Response** `422` validation error
+**Response** `429` rate limited: per client network (IPv4 address, IPv6 /64; `RATE_LIMIT_WAITLIST`, default
+`5/minute;30/hour`) and, shared by every caller, a global ceiling (`RATE_LIMIT_WAITLIST_GLOBAL`, default
+`200/hour;2000/day`). The body is the same for both.
+**Response** `503` `Retry-After: 5` — the rate limiter's store is unavailable; the endpoint fails closed
+
+### `POST /api/waitlist/removal-requests`
+
+Public endpoint (no auth required). Ask for a waitlist entry to be removed (contract `api.waitlist v1`).
+Flags the entry for an admin to delete; nothing is deleted here.
+
+**Body** `{ email: string (≤254), website?: string }` — unknown fields are rejected; `website` is a honeypot.
+
+**Response** `202` `{ "status": "received" }` — the same whether the address was flagged, was already
+flagged, is not listed, or the honeypot was filled
+**Response** `422` validation error
+**Response** `429` rate limited per client network (`RATE_LIMIT_WAITLIST_REMOVAL`, default `3/minute;10/hour`)
+**Response** `503` `Retry-After: 5` — the rate limiter's store is unavailable; the endpoint fails closed
 
 ### `GET /api/auth/demo-login`
 
@@ -114,7 +143,7 @@ reaching that branch already requires holding the token.
 
 ### `POST /api/auth/login`
 
-Authenticate with email and password. Rate limited: 5/minute. If MFA is enabled, `totp_code` is required.
+Authenticate with email and password. Rate limited: 5/minute. If MFA is enabled, `totp_code` is required. `password` is at most 128 characters (the same ceiling as register and change-password; longer is `422`). An unknown address, and an account with no password, cost one password verify like any other, so response time does not reveal which addresses have accounts.
 
 **Body** `LoginRequest`
 **Response** `200` `UserProfileResponse` + Set-Cookie | `401` invalid credentials | `403` MFA code required/invalid
@@ -164,7 +193,7 @@ the caller to `/login` with an explanation. The UI redirects to
 Request password reset. Mints a one-hour, single-use token and emails a link to
 `{APP_BASE_URL}/reset-password?token=…`. Always returns 202 — whether or not the
 address belongs to an account, and whether or not the mail server accepted the
-message — so it cannot be used to enumerate users. Rate limited: 3/minute.
+message — so it cannot be used to enumerate users. Rate limited: 3/minute. The mail is sent after the response, so timing does not reveal whether the account exists. Each address also has a silent cooldown of one reset mail per 5 minutes: a repeat request inside the window gets the same 202 and sends nothing.
 
 Requires `SMTP_HOST` + `SMTP_FROM_EMAIL` to actually deliver; see
 `docs/deployment.md` § Transactional Email for the log lines that tell you what
@@ -233,6 +262,8 @@ Start an OAuth login. Generates a CSRF state token, stores it in Redis for 10 mi
 ### `GET /api/auth/oauth/{provider}/callback`
 
 Provider callback. Validates the state token, exchanges the code for an access token, fetches user info, creates or links the account (filling in the avatar if missing), sets auth cookies, and redirects to `/`.
+
+Signing in with an identity already linked, or linking to an existing account with no password, works in every `REGISTRATION_MODE`. **Creating a new account** follows `REGISTRATION_MODE` like `POST /register`: unless it is `open`, a new identity with no existing user is refused. A redirect cannot carry an invite code, so in `invite` mode invitees register with their invite link. The refusal is the same `302` to `/login?error=oauth_failed` as a provider error, and so is the refusal to link to an account protected by a password: `oauth_account_exists` is no longer returned, so the response cannot be used to find out which addresses have accounts.
 
 **Query** `code`, `state` — or `error` when the user declines
 
@@ -336,6 +367,32 @@ deleted — the record of who registered with which code is the point.
 
 **Response** `200` `InviteResponse`
 **Response** `404` unknown invite
+
+### `GET /api/admin/waitlist`
+
+List open-beta waitlist entries, oldest first (contract `api.waitlist v1`, ADR 0008).
+
+**Query** `status?: "waiting" | "invited"`, `removal_requested?: bool` (`true`: only entries a visitor asked
+to have removed; `false`: only the others), `offset?: int = 0`, `limit?: int = 50` (max 100)
+**Response** `200` `{ entries, total, offset, limit }`; each entry carries `removal_requested_at` (when a removal
+was first requested, or `null`). The invite response's `entry` carries it too.
+
+### `POST /api/admin/waitlist/{entry_id}/invite`
+
+Send an email invite to a waitlist entry through the email-invite service and mark it `invited`.
+
+**Response** `201` `{ entry, invite, invite_url, email_sent }` — `email_sent: false` means the invite exists but the email failed; share `invite_url` by hand
+**Response** `400` the invite could not be created
+**Response** `404` unknown entry
+**Response** `409` `{ detail, code: "waitlist_already_invited", invite_id }` — use the invite resend route instead
+
+### `DELETE /api/admin/waitlist/{entry_id}`
+
+Erase a waitlist entry, whatever its status. A linked invite is left alone; revoke it with
+`DELETE /api/admin/invites/{invite_id}`.
+
+**Response** `204`
+**Response** `404` unknown entry
 
 ---
 
@@ -1980,7 +2037,7 @@ Handle Stripe webhook events (subscription created/updated/deleted). Verified vi
 
 ## Admin
 
-Requires `admin` role.
+Requires `admin` role. Unless `SINGLE_USER_MODE` is on or `ADMIN_REQUIRE_MFA=false`, the admin must also have MFA enrolled: every route here (and any other `require_role("admin")` route) answers `403` `{ "detail": "Enrol MFA to use admin features", "code": "mfa_required" }` until they do. `ADMIN_REQUIRE_MFA` defaults to true.
 
 ### `GET /api/admin/users`
 

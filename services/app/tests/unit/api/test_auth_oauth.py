@@ -442,7 +442,7 @@ class TestOAuthCallbackRefusals:
             async_client, OAuthAccountLinkRequiredError("already exists")
         )
 
-        assert "error=oauth_account_exists" in response.headers["location"]
+        assert "error=oauth_failed" in response.headers["location"]
 
     @pytest.mark.asyncio
     async def test_unverified_email_sets_no_cookies(self, async_client, mock_session):

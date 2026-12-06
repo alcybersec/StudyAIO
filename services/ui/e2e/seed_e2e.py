@@ -16,6 +16,7 @@ e2e-tests job already exports it.
     python3 e2e/seed_e2e.py user EMAIL PASSWORD
     python3 e2e/seed_e2e.py session EMAIL PASSWORD [--admin]   # as `user` (or `admin`), then print the session cookies as JSON
     python3 e2e/seed_e2e.py weakspots CODE
+    python3 e2e/seed_e2e.py waitlist EMAIL [--name NAME] [--removal-requested]   # a waiting open-beta waitlist row
     python3 e2e/seed_e2e.py studyitems CODE
     python3 e2e/seed_e2e.py learner EMAIL CODE   # a seeded user's own course: summary, 2 cards, 3 questions
 
@@ -66,6 +67,7 @@ from app.models.quiz import QuizQuestion  # noqa: E402
 from app.models.quiz_attempt import QuizAttempt  # noqa: E402
 from app.models.summary import Summary  # noqa: E402
 from app.models.user import User  # noqa: E402
+from app.models.waitlist_entry import WaitlistEntry  # noqa: E402
 
 
 def _owner(session: Session) -> User:
@@ -429,6 +431,30 @@ def refuse_unless_e2e(url: str) -> None:
         )
 
 
+def seed_waitlist(
+    session: Session, email: str, name: str | None, removal_requested: bool = False
+) -> None:
+    """A `waiting` waitlist row, written directly.
+
+    `POST /api/waitlist` is limited to 5/minute per client and every spec shares
+    one client address, so the admin spec seeds its rows here and leaves the
+    public budget to the specs that test the public form. Idempotent on email.
+    """
+    email = email.strip().lower()
+    if session.execute(
+        select(WaitlistEntry).where(WaitlistEntry.email == email)
+    ).scalar_one_or_none():
+        return
+    session.add(
+        WaitlistEntry(
+            email=email,
+            name=name,
+            status="waiting",
+            removal_requested_at=datetime.now(UTC) if removal_requested else None,
+        )
+    )
+
+
 def main() -> None:
     url = os.environ.get("DATABASE_URL_SYNC") or settings.database_url_sync
     refuse_unless_e2e(url)
@@ -450,6 +476,10 @@ def main() -> None:
     le = sub.add_parser("learner")
     le.add_argument("email")
     le.add_argument("code")
+    wl = sub.add_parser("waitlist")
+    wl.add_argument("email")
+    wl.add_argument("--name", default=None)
+    wl.add_argument("--removal-requested", action="store_true")
     ss = sub.add_parser("session")
     ss.add_argument("email")
     ss.add_argument("password")
@@ -466,6 +496,8 @@ def main() -> None:
             seed_studyitems(session, args.code)
         elif args.cmd == "weakspots":
             seed_weakspots(session, args.code)
+        elif args.cmd == "waitlist":
+            seed_waitlist(session, args.email, args.name, args.removal_requested)
         elif args.cmd == "learner":
             seed_learner(session, args.email, args.code)
         elif args.cmd == "user":

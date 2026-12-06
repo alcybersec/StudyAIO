@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { analyticsApi, artifactsApi, assetsApi, chatApi, conceptsApi, courseopsApi, coursesApi, dashboardApi, examsApi, gamificationApi, reviewApi, settingsApi, studyApi, uploadApi } from '../api/endpoints'
 import { adminApi } from '../api/admin'
+import { waitlistApi } from '../api/waitlist'
 import { feedbackApi } from '../api/feedback'
 import type { FlashcardCreate, FlashcardPatch, QuizQuestionCreate, QuizQuestionPatch, AdminUserUpdate, CreateSessionRequest, FeedbackRequest, FeedbackStatus, DashboardData, DeadlineUpdate, MergeConflictPolicy, QuizAttemptRequest, ReviewRequest, SettingsUpdate, TimedPlanRequest } from '../types'
 
@@ -948,6 +949,50 @@ export function useMergeCourse() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['courses'] })
       queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+    },
+  })
+}
+
+// ── Waitlist ───────────────────────────────────────────────────
+
+export function useJoinWaitlist() {
+  return useMutation({ mutationFn: waitlistApi.join })
+}
+
+export function useRequestWaitlistRemoval() {
+  return useMutation({ mutationFn: waitlistApi.requestRemoval })
+}
+
+export function useAdminWaitlist(params?: {
+  status?: 'waiting' | 'invited'
+  removal_requested?: boolean
+  offset?: number
+  limit?: number
+}) {
+  return useQuery({
+    queryKey: ['admin', 'waitlist', params],
+    queryFn: () => waitlistApi.adminList(params),
+  })
+}
+
+export function useInviteWaitlistEntry() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: waitlistApi.invite,
+    onSettled: () => {
+      // Settled, not success: a 409 means the list on screen was stale.
+      queryClient.invalidateQueries({ queryKey: ['admin', 'waitlist'] })
+      queryClient.invalidateQueries({ queryKey: ['admin', 'invites'] })
+    },
+  })
+}
+
+export function useDeleteWaitlistEntry() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: waitlistApi.remove,
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ['admin', 'waitlist'] })
     },
   })
 }

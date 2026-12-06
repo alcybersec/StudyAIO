@@ -3,8 +3,11 @@
 # token, API key or web-push auth string used as a fixture, or a revision-id-like
 # string inside an assertion message). None is a credential. Do not add a line
 # without reading the finding; a real secret is rotated, never listed here.
+# 2026-12: docs/CONTRACTS.md (UUID7 primary-key table row, "key, `default=...`")
+# is a column description in the waitlist contract, not a credential.
 #
 # Working-tree form (file:rule:line), used by the directory scan:
+docs/CONTRACTS.md:generic-api-key:1475
 services/app/tests/golden/test_push_structure.py:generic-api-key:28
 services/app/tests/safety/test_floor2_claude_oauth_token.py:generic-api-key:398
 services/app/tests/safety/test_floor2_email_delivery_logs.py:generic-api-key:26
@@ -27,6 +30,7 @@ services/ui/src/pages/RegisterPage.test.tsx:generic-api-key:117
 53ca535dfcd9dd454d74f14895a36ef89188bfa8:services/ui/src/lib/schemas.test.ts:generic-api-key:33
 74c60ca465a19a9c60352c0ad8ab000856f68c9d:services/app/tests/golden/test_push_structure.py:generic-api-key:29
 7eecbacb31d1c7327855dddaab228b7cdbe3700e:services/app/tests/unit/services/test_floor_fixes.py:generic-api-key:81
+95fe0d518bc1ebd43dd528cd2721f42d510d5add:docs/CONTRACTS.md:generic-api-key:1330
 aaeee0fc76362a938e156558598e93b6b3864316:services/app/tests/integration/test_idor_row_level.py:generic-api-key:343
 b2d4dde889d5c0640b287a49b41c94709deac292:services/app/tests/safety/test_floor2_claude_oauth_token.py:generic-api-key:387
 c79326045c3dd7c95155af35b9d6365af80e0181:services/app/tests/unit/services/test_floor_fixes.py:generic-api-key:81

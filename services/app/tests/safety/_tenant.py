@@ -31,8 +31,18 @@ from sqlalchemy.sql.elements import (
 #: id, with no ``user_id`` by contract. No route reads it; the webhook is
 #: signature-verified and system-scoped. Account deletion nulls its customer id
 #: (never deletes the row), pinned in ``test_floor1_worker_jobs.py``.
+#: ``waitlist_entries`` (``models.waitlist-entries v1``, ADR 0008, BETA): written
+#: before any account exists, no ``user_id`` by contract; the public route only
+#: inserts and returns no row, every read or change is ``require_role("admin")``.
 UNOWNED_TABLES = frozenset(
-    {"users", "invite_codes", "achievements", "daily_challenges", "stripe_webhook_events"}
+    {
+        "users",
+        "invite_codes",
+        "achievements",
+        "daily_challenges",
+        "stripe_webhook_events",
+        "waitlist_entries",
+    }
 )
 
 #: Owned, but with no ``user_id`` and no foreign key a closure over the schema

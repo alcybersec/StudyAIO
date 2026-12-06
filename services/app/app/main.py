@@ -46,6 +46,7 @@ from app.api import (
     summaries_router,
     uploads_router,
     usage_router,
+    waitlist_router,
     weakspots_router,
 )
 from app.config import settings
@@ -62,6 +63,7 @@ from app.core.exceptions import (
     GlobalCeilingError,
     InviteError,
     LastAdminError,
+    MfaRequiredError,
     ProviderCredentialError,
     QuotaExceededError,
     RateLimiterUnavailableError,
@@ -69,6 +71,7 @@ from app.core.exceptions import (
     StudyAIOError,
     TargetedDailyCapError,
     UserExistsError,
+    WaitlistAlreadyInvitedError,
 )
 from app.core.logging import configure_logging
 from app.core.observability import init_sentry
@@ -198,6 +201,19 @@ def check_single_user_mode() -> None:
     )
 
 
+def check_cookie_secure() -> None:
+    """Refuse to start behind an https base URL with non-Secure auth cookies.
+
+    Raises:
+        RuntimeError: `APP_BASE_URL` starts with https and `COOKIE_SECURE` is false.
+    """
+    if settings.app_base_url.strip().lower().startswith("https") and not settings.cookie_secure:
+        raise RuntimeError(
+            "FATAL: APP_BASE_URL is https but COOKIE_SECURE is false, so the session "
+            "cookies would be sent without the Secure attribute. Set COOKIE_SECURE=true."
+        )
+
+
 def warn_if_proxy_headers_untrusted() -> None:
     """Warn when the app is behind a proxy it has not been told to trust.
 
@@ -307,6 +323,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
 
     check_single_user_mode()
+    check_cookie_secure()
     secret_box.check_startup()
     warn_if_proxy_headers_untrusted()
     warn_if_embedding_provider_unavailable()
@@ -436,6 +453,7 @@ app.include_router(exports_router, prefix="/api", tags=["exports"])
 app.include_router(courseops_router, prefix="/api", tags=["courseops"])
 app.include_router(auth_router, prefix="/api", tags=["auth"])
 app.include_router(admin_router, prefix="/api", tags=["admin"])
+app.include_router(waitlist_router, prefix="/api", tags=["waitlist"])
 app.include_router(analytics_router, prefix="/api", tags=["analytics"])
 app.include_router(chat_router, prefix="/api", tags=["chat"])
 app.include_router(gamification_router, prefix="/api", tags=["gamification"])
@@ -470,6 +488,12 @@ async def ai_consent_required_handler(
             "consent_version": settings.ai_consent_version,
         },
     )
+
+
+@app.exception_handler(MfaRequiredError)
+async def mfa_required_handler(request: Request, exc: MfaRequiredError) -> JSONResponse:
+    """Handle an admin without MFA with 403 and a stable machine code."""
+    return JSONResponse(status_code=403, content={"detail": str(exc), "code": "mfa_required"})
 
 
 @app.exception_handler(AuthorizationError)
@@ -520,6 +544,21 @@ async def global_ceiling_handler(request: Request, exc: GlobalCeilingError) -> J
 async def invite_error_handler(request: Request, exc: InviteError) -> JSONResponse:
     """Handle invalid invite codes with 400."""
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(WaitlistAlreadyInvitedError)
+async def waitlist_already_invited_handler(
+    request: Request, exc: WaitlistAlreadyInvitedError
+) -> JSONResponse:
+    """Handle a second invite for one waitlist entry with 409 and a stable code."""
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": str(exc),
+            "code": "waitlist_already_invited",
+            "invite_id": exc.invite_id,
+        },
+    )
 
 
 @app.exception_handler(RegistrationClosedError)

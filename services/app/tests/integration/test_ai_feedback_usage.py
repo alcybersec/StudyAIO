@@ -154,7 +154,7 @@ class TestCrossUserFeedback:
                 "comment": "wrong about sockets",
             },
         )
-        admin = await make_user(role="admin")
+        admin = await make_user(role="admin", mfa_enabled=True)
         resp = await client_factory(admin).get("/api/admin/ai-feedback")
         assert resp.status_code == 200, resp.text
         assert alice.id not in resp.text and alice.email not in resp.text
@@ -521,7 +521,7 @@ class TestRetentionReadout:
         assert (await client_factory(member).get("/api/admin/usage/retention")).status_code == 403
         assert (await client_factory().get("/api/admin/usage/retention")).status_code == 401
 
-        admin_client = client_factory(await make_user(role="admin"))
+        admin_client = client_factory(await make_user(role="admin", mfa_enabled=True))
         resp = await admin_client.get("/api/admin/usage/retention", params={"weeks": 8})
         assert resp.status_code == 200, resp.text
         body = resp.json()

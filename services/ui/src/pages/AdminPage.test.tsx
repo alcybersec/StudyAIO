@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AdminPage } from './AdminPage'
+import { classifyResponse } from '../api/errors'
 import { useAdminUsers, useSystemMetrics, useUpdateAdminUser } from '../hooks/useApi'
 
 vi.mock('../hooks/useApi', async (importOriginal) => {
@@ -165,6 +166,22 @@ describe('AdminPage section isolation', () => {
 
     expect(refetchMetrics).toHaveBeenCalledTimes(1)
     expect(refetchUsers).not.toHaveBeenCalled()
+  })
+
+  it('points an admin without MFA to the setup page instead of a generic error', () => {
+    const error = classifyResponse(403, { detail: 'Enrol MFA to use admin features', code: 'mfa_required' })
+    mockMetrics.mockReturnValue(asResult({ data: undefined, isLoading: false, isError: true, error, refetch: vi.fn() }))
+    mockUsers.mockReturnValue(
+      asResult({ data: undefined, isLoading: false, isError: true, error, refetch: vi.fn() }),
+    )
+
+    renderPage()
+
+    expect(screen.getAllByText(/two-factor authentication is required/i).length).toBeGreaterThan(0)
+    for (const link of screen.getAllByRole('link', { name: /set up two-factor/i })) {
+      expect(link).toHaveAttribute('href', '/profile')
+    }
+    expect(screen.queryByText(/users couldn't load/i)).not.toBeInTheDocument()
   })
 
   it('shows an EmptyState when no users match the filters', () => {

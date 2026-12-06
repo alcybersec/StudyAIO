@@ -127,6 +127,14 @@ class Settings(BaseSettings):
     #: never blocked, tight enough that the endpoint is not a spam vector.
     rate_limit_feedback: str = "10/minute"
     rate_limit_usage_events: str = "60/minute"
+    #: Per IP, on the public waitlist form. Its only brake (no account, no
+    #: captcha), so the limiter fails closed on this path.
+    rate_limit_waitlist: str = "5/minute;30/hour"
+    #: One bucket for every caller on the submit route: bounds what many networks
+    #: together can write.
+    rate_limit_waitlist_global: str = "200/hour;2000/day"
+    #: Removal requests insert nothing, so only a per-network limit applies.
+    rate_limit_waitlist_removal: str = "3/minute;10/hour"
 
     # OpenAPI
     openapi_enabled: bool = True
@@ -173,6 +181,10 @@ class Settings(BaseSettings):
     settings_encryption_key: SecretStr = SecretStr("")
     # "open" | "invite" | "closed" — gates POST /api/auth/register
     registration_mode: str = "open"
+    #: `require_role("admin")` answers 403 `mfa_required` for an admin with no
+    #: MFA enrolled (BETA-08 F4). `SINGLE_USER_MODE` is exempt: there the
+    #: caller is the default admin without signing in, so there is no factor.
+    admin_require_mfa: bool = True
 
     #: Rate-limit counters live in Redis so every worker process shares them
     #: (SEC-10, GL#28). Empty means `redis_url`. On a Redis outage auth

@@ -49,6 +49,7 @@ from app.models.user_achievement import UserAchievement
 from app.models.user_daily_challenge import UserDailyChallenge
 from app.models.user_settings import UserSettings
 from app.models.user_xp import UserXP
+from app.models.waitlist_entry import WaitlistEntry
 from app.models.xp_event import XPEvent
 
 __all__ = [
@@ -98,5 +99,6 @@ __all__ = [
     "UserDailyChallenge",
     "UserSettings",
     "UserXP",
+    "WaitlistEntry",
     "XPEvent",
 ]

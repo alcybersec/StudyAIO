@@ -27,7 +27,9 @@ class LoginRequest(BaseModel):
     """User login request."""
 
     email: EmailStr
-    password: str
+    # Same ceiling as register and change-password: Argon2 should never be fed
+    # an attacker-sized body.
+    password: str = Field(max_length=128)
     totp_code: str | None = None
     # An MFA backup code, submitted *instead of* `totp_code` by a user who has
     # lost their authenticator. Consumed on use. Neither field replaces
@@ -40,7 +42,7 @@ class LoginRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     """Password change request."""
 
-    old_password: str
+    old_password: str = Field(max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
 
 

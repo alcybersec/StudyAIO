@@ -1,5 +1,6 @@
 """Business logic for user registration, authentication, and profile management."""
 
+import functools
 import json
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
@@ -16,11 +17,13 @@ from app.core.auth import (
     hash_password,
     verify_password,
 )
+from app.core.auth_metrics import AUTH_HARDENING_TOTAL
 from app.core.exceptions import (
     AuthenticationError,
     AuthorizationError,
     OAuthAccountLinkRequiredError,
     OAuthEmailUnverifiedError,
+    RegistrationClosedError,
     UserExistsError,
 )
 from app.core.security import (
@@ -36,6 +39,18 @@ from app.models.user import User
 from app.services import notification_service
 
 logger = structlog.get_logger()
+
+
+@functools.cache
+def _dummy_password_hash() -> str:
+    """A fixed Argon2id hash of a throwaway value, for equalising login cost.
+
+    Built lazily and once, with the same hasher as real passwords so the verify
+    costs the same. The value it hashes is random per process and discarded, so
+    no input can ever match it.
+    """
+    return hash_password(generate_magic_link_token())
+
 
 # Password validation
 MIN_PASSWORD_LENGTH = 8
@@ -153,13 +168,18 @@ async def authenticate_user(
     result = await session.execute(select(User).where(User.email == normalize_email(email)))
     user = result.scalar_one_or_none()
 
-    if not user:
+    # Always one Argon2 verify, so response time does not say whether the
+    # address has a password account (BETA-08 F1). A missing user, or one with
+    # no password (OAuth or magic-link only), is checked against a dummy hash
+    # and refused whatever the verify returns.
+    has_password = user is not None and bool(user.hashed_password)
+    target = user.hashed_password if has_password else _dummy_password_hash()
+    password_ok = verify_password(password, target)
+    if not has_password:
+        AUTH_HARDENING_TOTAL.labels(outcome="login_dummy_verify").inc()
         raise AuthenticationError("Invalid email or password")
 
-    if not user.hashed_password:
-        raise AuthenticationError("Invalid email or password")
-
-    if not verify_password(password, user.hashed_password):
+    if not password_ok:
         raise AuthenticationError("Invalid email or password")
 
     if not user.is_active:
@@ -834,12 +854,21 @@ async def create_or_link_oauth(
             provider=provider,
             user_id=user.id,
         )
+        AUTH_HARDENING_TOTAL.labels(outcome="oauth_link_refused").inc()
         raise OAuthAccountLinkRequiredError(
             "An account with this email address already exists and is protected by a "
             "password. Sign in with your password instead."
         )
 
     if not user:
+        # BETA-08 F3: OAuth is a sign-up door, so it obeys the same mode as
+        # POST /register. A redirect cannot carry an invite code, so invite
+        # mode refuses too: invitees register with the invite link. Existing
+        # identities and existing passwordless accounts are unaffected.
+        if settings.registration_mode != "open":
+            AUTH_HARDENING_TOTAL.labels(outcome="oauth_signup_refused").inc()
+            logger.warning("oauth_signup_refused", provider=provider)
+            raise RegistrationClosedError()
         # Create new user
         username = email.split("@")[0]
         # Ensure unique username

@@ -1,21 +1,29 @@
 """Admin API endpoints — user management and system metrics."""
 
 from datetime import datetime
+from typing import Literal
 from urllib.parse import quote_plus
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, EmailStr, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_role
 from app.config import settings
 from app.core.cache import DASHBOARD_TTL_SECONDS, cache_get, cache_set
 from app.core.database import get_session
-from app.core.exceptions import InviteError
+from app.core.exceptions import InviteError, WaitlistAlreadyInvitedError
 from app.models.invite_code import InviteCode
 from app.models.user import User
-from app.services import admin_service, email_service, invite_service, user_service
+from app.models.waitlist_entry import WaitlistEntry
+from app.services import (
+    admin_service,
+    email_service,
+    invite_service,
+    user_service,
+    waitlist_service,
+)
 
 logger = structlog.get_logger()
 
@@ -909,3 +917,187 @@ async def clear_user_mfa(
         ),
         mfa_was_enabled=was_enabled,
     )
+
+
+# ── Waitlist (api.waitlist v1) ────────────────────────────────────
+
+
+class WaitlistEntryResponse(BaseModel):
+    """One waitlist entry as an admin sees it."""
+
+    id: str
+    email: str
+    name: str | None
+    institution: str | None
+    field_of_study: str | None
+    status: str
+    invite_id: str | None
+    invited_at: datetime | None
+    #: When a visitor first asked to be removed (an admin acts on it), or null.
+    removal_requested_at: datetime | None
+    #: When the linked invite was accepted (the person registered).
+    invite_accepted_at: datetime | None
+    created_at: datetime
+
+
+class WaitlistListResponse(BaseModel):
+    """A page of waitlist entries."""
+
+    entries: list[WaitlistEntryResponse]
+    total: int
+    offset: int
+    limit: int
+
+
+class WaitlistInviteRequest(BaseModel):
+    """Options for inviting a waitlist entry. The address is the entry's, never the body's."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expires_in_days: int | None = Field(default=14, ge=1, le=365)
+    note: str | None = Field(default=None, max_length=200)
+
+
+class WaitlistInviteResponse(BaseModel):
+    """An invited entry, its invite, and the link (the only time it is shown)."""
+
+    entry: WaitlistEntryResponse
+    invite: InviteResponse
+    invite_url: str
+    email_sent: bool
+
+
+def _waitlist_entry_to_response(
+    entry: WaitlistEntry, invite: InviteCode | None = None
+) -> WaitlistEntryResponse:
+    """Serialize an entry; `invite` overrides the relationship when already in hand."""
+    linked = invite if invite is not None else entry.invite
+    return WaitlistEntryResponse(
+        id=entry.id,
+        email=entry.email,
+        name=entry.name,
+        institution=entry.institution,
+        field_of_study=entry.field_of_study,
+        status=entry.status,
+        invite_id=entry.invite_id,
+        invited_at=entry.invited_at,
+        removal_requested_at=entry.removal_requested_at,
+        invite_accepted_at=linked.accepted_at if linked is not None else None,
+        created_at=entry.created_at,
+    )
+
+
+@router.get(
+    "/admin/waitlist",
+    response_model=WaitlistListResponse,
+    summary="List the waitlist",
+    description="Waitlist entries, oldest first. Admin only.",
+)
+async def list_waitlist(
+    status: Literal["waiting", "invited"] | None = None,
+    removal_requested: bool | None = None,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    _admin: User = Depends(require_role("admin")),
+    session: AsyncSession = Depends(get_session),
+) -> WaitlistListResponse:
+    """List waitlist entries (admin only)."""
+    entries, total = await waitlist_service.list_entries(
+        session, status=status, removal_requested=removal_requested, offset=offset, limit=limit
+    )
+    return WaitlistListResponse(
+        entries=[_waitlist_entry_to_response(e) for e in entries],
+        total=total,
+        offset=offset,
+        limit=limit,
+    )
+
+
+@router.post(
+    "/admin/waitlist/{entry_id}/invite",
+    response_model=WaitlistInviteResponse,
+    status_code=201,
+    summary="Invite a waitlist entry",
+    description=(
+        "Mint a single-use invite for the entry's address and email it. Returns the "
+        "link whether or not delivery succeeded. 409 when already invited. Admin only."
+    ),
+)
+async def invite_waitlist_entry(
+    entry_id: str,
+    body: WaitlistInviteRequest,
+    admin: User = Depends(require_role("admin")),
+    session: AsyncSession = Depends(get_session),
+) -> WaitlistInviteResponse:
+    """Invite one waitlist entry and email the link (admin only)."""
+    try:
+        result = await waitlist_service.invite_entry(
+            session,
+            entry_id,
+            created_by=admin.id,
+            expires_in_days=body.expires_in_days,
+            note=body.note,
+        )
+    except WaitlistAlreadyInvitedError:
+        waitlist_service.record_invite_outcome("already_invited")
+        raise
+    except InviteError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Waitlist entry not found")
+
+    entry, minted = result.entry, result.minted
+    invite_url = (
+        f"{settings.app_base_url.rstrip('/')}/register?invite={quote_plus(minted.raw_token)}"
+    )
+    # Commit before sending, as `/admin/invites/send` does: a send failure must
+    # not undo a good invite.
+    await session.commit()
+
+    expires_phrase = (
+        f"in {body.expires_in_days} days" if body.expires_in_days is not None else "never"
+    )
+    try:
+        email_sent = await email_service.send_invite(
+            to_email=entry.email,
+            invite_url=invite_url,
+            expires_phrase=expires_phrase,
+            note=body.note,
+        )
+    except Exception:
+        logger.warning("invite_email_delivery_failed", invite_id=minted.invite.id, exc_info=True)
+        email_sent = False
+
+    if email_sent:
+        await invite_service.mark_invite_sent(session, minted.invite)
+        await session.commit()
+    waitlist_service.record_invite_outcome("sent" if email_sent else "not_sent")
+
+    await session.refresh(minted.invite)
+    return WaitlistInviteResponse(
+        entry=_waitlist_entry_to_response(entry, minted.invite),
+        invite=_invite_to_response(minted.invite),
+        invite_url=invite_url,
+        email_sent=email_sent,
+    )
+
+
+@router.delete(
+    "/admin/waitlist/{entry_id}",
+    status_code=204,
+    summary="Delete a waitlist entry",
+    description=(
+        "Erase one entry in any status. The linked invite is left alone; revoke it "
+        "separately. Admin only."
+    ),
+)
+async def delete_waitlist_entry(
+    entry_id: str,
+    _admin: User = Depends(require_role("admin")),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """Delete one waitlist entry (admin only)."""
+    if not await waitlist_service.delete_entry(session, entry_id):
+        raise HTTPException(status_code=404, detail="Waitlist entry not found")
+    await session.commit()
+    return Response(status_code=204)

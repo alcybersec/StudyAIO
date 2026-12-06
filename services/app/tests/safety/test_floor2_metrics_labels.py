@@ -27,9 +27,13 @@ from tests.safety._source import app_modules, dotted, parse, rel
 #: Labels whose every value must be a string literal from a closed set, at every
 #: ``.labels(...)`` site. ``action`` is ``core.login-throttle-metrics v1``
 #: (M34-S3-BACKEND-012): which auth-throttle store operation failed. Never the
-#: email, the Redis key or the request path.
+#: email, the Redis key or the request path. ``reason`` is
+#: ``studyaio_waitlist_deletions_total`` (``api.waitlist v1``, ADR 0008, BETA-03):
+#: ``WAITLIST_DELETION_REASONS``, why a waitlist row was deleted. Never the email
+#: or the entry id; ``delete_by_email`` rejects any other value.
 ENUM_LABELS: dict[str, frozenset[str]] = {
     "action": frozenset({"read", "record", "clear", "limit"}),
+    "reason": frozenset({"admin", "account_deletion"}),
 }
 ALLOWED_LABELS = frozenset({"stage", "outcome", "error_class"}) | frozenset(ENUM_LABELS)
 #: Locals a label value may be read from. Each is bound from a constant table or a
