@@ -51,9 +51,8 @@ export function RemovalRequestForm() {
   }
 
   return (
-    <div className="mt-8 border-t border-border pt-6">
-      <h3 className="text-sm font-semibold text-text">{t('Remove me from the waitlist')}</h3>
-      <p className="mt-1 text-xs text-text-muted">
+    <div>
+      <p className="text-xs text-text-muted">
         {t('Enter the address you signed up with and we will remove it.')}
       </p>
       {done ? (
@@ -61,7 +60,7 @@ export function RemovalRequestForm() {
           {t('If that address is on the waitlist, it will be removed.')}
         </p>
       ) : (
-        <form onSubmit={onSubmit} noValidate className="mt-3 space-y-3" aria-label={t('Remove me from the waitlist')}>
+        <form onSubmit={onSubmit} noValidate className="relative mt-3 space-y-3" aria-label={t('Remove me from the waitlist')}>
           <Input
             id="removal-email"
             name="email"

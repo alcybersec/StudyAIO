@@ -33,10 +33,38 @@ const API_URL = process.env.E2E_API_URL || 'http://localhost:8000'
 
 type Mode = 'open' | 'invite'
 
-// The page carries two forms with an "Email (required)" field (join and
-// remove), so locators are scoped to the form they mean.
+// The page carries three forms with an "Email (required)" field (the hero
+// quick form, the main waitlist form and the removal form), and two buttons
+// named "Join the waitlist", so locators are scoped to the form they mean.
+const heroForm = (page: Page) => page.getByRole('form', { name: 'Join the waitlist (quick)' })
 const waitlistForm = (page: Page) => page.getByRole('form', { name: 'Open-beta waitlist' })
 const waitlistEmail = (page: Page) => waitlistForm(page).getByLabel('Email (required)')
+const joinButton = (page: Page) => waitlistForm(page).getByRole('button', { name: 'Join the waitlist' })
+const footerLink = (page: Page, name: string) =>
+  page.getByRole('navigation', { name: 'Footer' }).getByRole('link', { name })
+
+// The removal form sits inside <details id="remove">, closed by default.
+const removalDisclosure = (page: Page) => page.locator('details#remove')
+const removalForm = (page: Page) => page.getByRole('form', { name: 'Remove me from the waitlist' })
+
+/** Open the removal disclosure through its own summary and return the form. */
+async function openRemoval(page: Page) {
+  const details = removalDisclosure(page)
+  if (!(await details.evaluate((el) => (el as HTMLDetailsElement).open))) {
+    await details.locator('summary').click()
+  }
+  await expect(removalForm(page)).toBeVisible()
+  return removalForm(page)
+}
+
+/** Open the "Add details (optional)" disclosure of the main waitlist form. */
+async function openDetails(page: Page) {
+  const details = waitlistForm(page).locator('details')
+  if (!(await details.evaluate((el) => (el as HTMLDetailsElement).open))) {
+    await details.locator('summary').click()
+  }
+  await expect(waitlistForm(page).getByLabel('Name (optional)')).toBeVisible()
+}
 
 function config(mode: Mode) {
   return {
@@ -78,17 +106,18 @@ test.describe('Landing page, closed beta', () => {
 
     await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
     await expect(page.getByText('Closed beta', { exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Join the open-beta waitlist' })).toBeVisible()
+    await expect(heroForm(page)).toBeVisible()
+    await expect(waitlistForm(page)).toBeAttached()
     await expect(page.getByRole('link', { name: 'Create your account' })).toHaveCount(1) // invite-holders only
     await expect(page).toHaveURL(/\/$/)
 
     await closeSession(context)
   })
 
-  test('the hero button scrolls to the waitlist and focuses the email field', async ({ browser }) => {
+  test('the footer link scrolls to the waitlist and focuses the email field', async ({ browser }) => {
     const { context, page } = await landing(browser, 'invite')
 
-    await page.getByRole('button', { name: 'Join the open-beta waitlist' }).click()
+    await footerLink(page, 'Join the waitlist').click()
 
     const email = waitlistEmail(page)
     await expect(email).toBeFocused()
@@ -105,29 +134,32 @@ test.describe('Landing page, closed beta', () => {
     })
 
     const email = waitlistEmail(page)
-    await page.getByRole('button', { name: 'Join the waitlist' }).click()
-    await expect(page.getByText('Enter your email address.')).toBeVisible()
+    await joinButton(page).click()
+    await expect(waitlistForm(page).getByText('Enter your email address.')).toBeVisible()
 
     await email.fill('not-an-email')
-    await page.getByRole('button', { name: 'Join the waitlist' }).click()
-    await expect(page.getByText('Enter a valid email address.')).toBeVisible()
+    await joinButton(page).click()
+    await expect(waitlistForm(page).getByText('Enter a valid email address.')).toBeVisible()
     await expect(page.getByText("You're on the list")).toHaveCount(0)
     expect(sent).toBe(0)
 
     await closeSession(context)
   })
 
-  for (const formName of ['Open-beta waitlist', 'Remove me from the waitlist']) {
+  for (const formName of ['Join the waitlist (quick)', 'Open-beta waitlist', 'Remove me from the waitlist']) {
     test(`the honeypot in the "${formName}" form exists, is hidden and cannot be reached with the keyboard`, async ({
       browser,
     }) => {
       const { context, page } = await landing(browser, 'invite')
 
-      // Both forms carry a field named "website", so scope to the form under test.
+      // The removal form is folded away; open it before looking at it.
+      if (formName === 'Remove me from the waitlist') await openRemoval(page)
+
+      // All three forms carry a field named "website", so scope to the form under test.
       const form = page.getByRole('form', { name: formName })
       const honeypot = form.locator('input[name=website]')
       await expect(honeypot).toHaveCount(1)
-      await expect(page.locator('input[name=website]')).toHaveCount(2)
+      await expect(page.locator('input[name=website]')).toHaveCount(3)
       // Playwright counts any non-empty box as visible, and the input keeps its own
       // size inside a clipped wrapper, so assert what a person can actually see:
       // the wrapper is 0x0 with overflow hidden, and the field sits off-screen.
@@ -166,9 +198,10 @@ test.describe('Landing page, closed beta', () => {
 
     // First submission, with the optional fields filled in.
     await waitlistEmail(page).fill(email)
+    await openDetails(page)
     await waitlistForm(page).getByLabel('Name (optional)').fill('First Writer')
     const first = accepted()
-    await page.getByRole('button', { name: 'Join the waitlist' }).click()
+    await joinButton(page).click()
     const firstResponse = await first
     const firstBody = await firstResponse.json()
     await expect(page.getByText("You're on the list")).toBeVisible()
@@ -178,9 +211,10 @@ test.describe('Landing page, closed beta', () => {
     await page.reload()
     await expect(waitlistEmail(page)).toBeVisible()
     await waitlistEmail(page).fill(email)
+    await openDetails(page)
     await waitlistForm(page).getByLabel('Name (optional)').fill('Someone Else')
     const second = accepted()
-    await page.getByRole('button', { name: 'Join the waitlist' }).click()
+    await joinButton(page).click()
     const secondResponse = await second
     const secondBody = await secondResponse.json()
     await expect(page.getByText("You're on the list")).toBeVisible()
@@ -191,6 +225,69 @@ test.describe('Landing page, closed beta', () => {
     expect(secondBody).toEqual(firstBody)
     expect(firstBody).toEqual({ status: 'received' })
     expect(secondText).toBe(firstText)
+
+    await closeSession(context)
+  })
+
+  test('the hero quick form submits an email alone and shows the success state', async ({ browser }) => {
+    const { context, page } = await landing(browser, 'invite')
+    const sent = page.waitForResponse(
+      (r) => r.url().endsWith('/api/waitlist') && r.request().method() === 'POST',
+    )
+
+    const hero = heroForm(page)
+    await expect(hero.getByLabel('Name (optional)')).toHaveCount(0)
+    await hero.getByLabel('Email (required)').fill(testEmail())
+    await hero.getByRole('button', { name: 'Join the waitlist' }).click()
+
+    expect((await sent).status()).toBe(202)
+    await expect(page.getByRole('status').filter({ hasText: "You're on the list" })).toBeVisible()
+    // The two forms keep their own state: the main form is still there.
+    await expect(waitlistForm(page)).toBeAttached()
+
+    await closeSession(context)
+  })
+
+  test('the FAQ lists five questions, collapsed, and one opens on click', async ({ browser }) => {
+    const { context, page } = await landing(browser, 'invite')
+
+    const faq = page.getByRole('region', { name: 'Questions' })
+    const items = faq.locator('details')
+    await expect(items).toHaveCount(5)
+    for (let i = 0; i < 5; i += 1) {
+      expect(await items.nth(i).evaluate((el) => (el as HTMLDetailsElement).open)).toBe(false)
+    }
+
+    await items.first().locator('summary').click()
+    expect(await items.first().evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true)
+    expect(await items.nth(1).evaluate((el) => (el as HTMLDetailsElement).open)).toBe(false)
+
+    await closeSession(context)
+  })
+
+  test('the footer "Remove me from the waitlist" link opens the removal disclosure', async ({
+    browser,
+  }) => {
+    const { context, page } = await landing(browser, 'invite')
+
+    await expect(removalForm(page)).toBeHidden()
+    await footerLink(page, 'Remove me from the waitlist').click()
+    expect(await removalDisclosure(page).evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true)
+    await expect(removalForm(page)).toBeVisible()
+
+    await closeSession(context)
+  })
+
+  test('the product preview is hidden from assistive technology', async ({ browser }) => {
+    const { context, page } = await landing(browser, 'invite')
+
+    // Rendered for large screens only, so assert on the DOM, not on visibility.
+    const preview = page
+      .locator('[aria-hidden="true"]')
+      .filter({ hasText: 'Example' })
+      .filter({ hasText: 'Flashcard' })
+    await expect(preview).toHaveCount(1)
+    await expect(preview).toHaveAttribute('aria-hidden', 'true')
 
     await closeSession(context)
   })
@@ -210,7 +307,10 @@ test.describe('Landing page, closed beta', () => {
     await expect(page.getByText(/The waitlist stores only what you enter here\./)).toBeVisible()
     await expect(page.getByText(/IP address and the time of your request/)).toBeVisible()
     await expect(page.getByText(/To have your entry removed, use the form below\./)).toBeVisible()
-    await expect(page.getByRole('heading', { name: 'Remove me from the waitlist' })).toBeVisible()
+    // The removal form is a collapsed disclosure; its summary is what shows.
+    await expect(removalDisclosure(page).locator('summary')).toBeVisible()
+    await expect(removalDisclosure(page).locator('summary')).toHaveText('Remove me from the waitlist')
+    await expect(removalForm(page)).toBeHidden()
 
     await closeSession(context)
   })
@@ -226,12 +326,12 @@ test.describe('Landing page, closed beta', () => {
     )
 
     await waitlistEmail(page).fill(testEmail())
-    await page.getByRole('button', { name: 'Join the waitlist' }).click()
+    await joinButton(page).click()
     await expect(
       page.getByText("We're getting a lot of requests right now. Please try again later."),
     ).toBeVisible()
     await expect(page.getByText("You're on the list")).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Join the waitlist' })).toBeVisible()
+    await expect(joinButton(page)).toBeVisible()
 
     await closeSession(context)
   })
@@ -243,7 +343,7 @@ test.describe('Landing page, closed beta', () => {
     const unknown = testEmail()
     seedDb('waitlist', listed)
     const { context, page } = await landing(browser, 'invite')
-    const form = page.getByRole('form', { name: 'Remove me from the waitlist' })
+    const form = await openRemoval(page)
     const sent = () =>
       page.waitForResponse(
         (r) => r.url().endsWith('/api/waitlist/removal-requests') && r.request().method() === 'POST',
@@ -266,7 +366,7 @@ test.describe('Landing page, closed beta', () => {
 
     // An address nobody listed gets the identical answer.
     await page.reload()
-    const form2 = page.getByRole('form', { name: 'Remove me from the waitlist' })
+    const form2 = await openRemoval(page)
     await form2.getByLabel('Email (required)').fill(unknown)
     const second = sent()
     await form2.getByRole('button', { name: 'Request removal' }).click()
@@ -286,7 +386,7 @@ test.describe('Landing page, closed beta', () => {
     await page.route('**/api/waitlist/removal-requests', (route) =>
       route.fulfill({ status: 429, json: { detail: 'Too many requests' } }),
     )
-    const form = page.getByRole('form', { name: 'Remove me from the waitlist' })
+    const form = await openRemoval(page)
     await form.getByLabel('Email (required)').fill(testEmail())
     await form.getByRole('button', { name: 'Request removal' }).click()
     await expect(
@@ -315,7 +415,9 @@ test.describe('Landing page, open beta', () => {
     await expect(page.getByText('Open beta', { exact: true })).toBeVisible()
     await expect(page.getByText('Closed beta', { exact: true })).toHaveCount(0)
     await expect(page.getByRole('link', { name: 'Create your account' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Join the open-beta waitlist' })).toHaveCount(0)
+    await expect(heroForm(page)).toHaveCount(0)
+    await expect(waitlistForm(page)).toHaveCount(0)
+    await expect(removalDisclosure(page)).toHaveCount(0)
     await expect(page.getByLabel('Email (required)')).toHaveCount(0)
     await expect(page.locator('input[name=website]')).toHaveCount(0)
 
@@ -330,7 +432,8 @@ test.describe('Signed-in users never see the landing page', () => {
     await page.goto('/')
     await expect(page.getByRole('heading', { name: /home/i })).toBeVisible({ timeout: 15_000 })
     await expect(page.getByText('Closed beta', { exact: true })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Join the open-beta waitlist' })).toHaveCount(0)
+    await expect(heroForm(page)).toHaveCount(0)
+    await expect(waitlistForm(page)).toHaveCount(0)
     await expect(page).toHaveURL(/\/$/)
     await closeSession(context)
   })

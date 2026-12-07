@@ -51,7 +51,7 @@ export function generate() {
     const collectProse = (n) => {
       if (ts.isPropertyAssignment(n) && ts.isStringLiteral(n.initializer)) {
         const name = n.name.getText(sf).replace(/['"]/g, '')
-        if (['label', 'title', 'description', 'desc', 'hint', 'section', 'text', 'name'].includes(name) &&
+        if (['label', 'title', 'description', 'desc', 'hint', 'section', 'text', 'name', 'body'].includes(name) &&
             prose(n.initializer.text)) {
           keys.add(n.initializer.text)
         }
@@ -65,7 +65,7 @@ export function generate() {
       const collect = (n) => {
         if (ts.isPropertyAssignment(n) && ts.isStringLiteral(n.initializer)) {
           const name = n.name.getText(sf).replace(/['"]/g, '')
-          if (['label', 'title', 'description', 'desc', 'hint', 'text', 'name'].includes(name) &&
+          if (['label', 'title', 'description', 'desc', 'hint', 'text', 'name', 'body'].includes(name) &&
               prose(n.initializer.text)) {
             keys.add(n.initializer.text)
           }
