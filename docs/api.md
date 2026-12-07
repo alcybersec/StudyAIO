@@ -255,9 +255,9 @@ contract as `change-password` above. The UI redirects to
 
 ### `GET /api/auth/oauth/{provider}`
 
-Start an OAuth login. Generates a CSRF state token, stores it in Redis for 10 minutes, and redirects to the provider's consent screen. `provider` must be `google` or `github`.
+Start an OAuth login. Generates a CSRF state token, stores it in Redis for 10 minutes, mirrors it into a short-lived state cookie, and redirects to the provider's consent screen. `provider` must be `google` or `github`. Rate limited: 10/minute per client address. The provider's configuration is checked before any state is stored, so an unknown or unconfigured provider writes nothing.
 
-**Response** `302` Redirect to the provider | `400` unknown provider or provider not configured
+**Response** `302` Redirect to the provider, with the state cookie | `400` unknown provider or provider not configured | `429` rate limited | `503` `Retry-After: 5` — the rate limiter's store is unavailable; `/api/auth/` fails closed
 
 ### `GET /api/auth/oauth/{provider}/callback`
 
@@ -1820,9 +1820,10 @@ Disconnect a Google Calendar integration. Revokes token and deletes all event ma
 
 ### `POST /api/calendar/webhook`
 
-Google Calendar push notification handler. No auth — verified via channel token headers (`x-goog-channel-id`, `x-goog-resource-id`).
+Google Calendar push notification handler. No auth — verified by the channel token: `X-Goog-Channel-Token` must equal the HMAC of the sync id named in `X-Goog-Channel-Id` (`gcal_service.channel_token_for`), checked before any lookup. A bad or missing token gets the same `401` whether or not the sync exists, and changes nothing. Tokens derive from the server's JWT secret, so rotating it invalidates every channel token. The app registers no watch channel today, so every call is currently rejected.
 
-**Response** `200`
+**Headers** `X-Goog-Channel-Id` (the sync id), `X-Goog-Channel-Token`, `X-Goog-Resource-Id`
+**Response** `200` token valid; an incremental pull runs for that sync (an unknown sync id is ignored) | `400` missing `X-Goog-Channel-Id` | `401` missing or wrong `X-Goog-Channel-Token`
 
 ---
 
