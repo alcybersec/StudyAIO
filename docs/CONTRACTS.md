@@ -1117,8 +1117,8 @@ The open-beta waitlist: a public, unauthenticated submit and two admin routes (t
 `backend` — `app/services/waitlist_service.py`, the routes (`app/api/waitlist.py`, or the admin
 pair in `app/api/admin.py`), `app/core/rate_limit.py`, `app/core/exceptions.py`, `app/config.py`;
 `data` — `models.waitlist-entries v1`. Consumers: `frontend` (landing page, admin waitlist tab),
-`qa` (BETA-05), `safety` (BETA-06), the operator (the auth proxy bypasses exactly the public reads
-and writes named here).
+`qa` (BETA-05), `safety` (BETA-06). The public hostname has no auth proxy (ADR 0008 amendment
+(d)); the public reads and writes named here carry their own controls.
 
 | Method | Path | Caller | Body / query | Result |
 |---|---|---|---|---|
@@ -1137,8 +1137,8 @@ an entry (below, and `models.waitlist-entries v1`, Retention).
 `AuthConfigResponse`. The landing page reads it unchanged: closed beta is
 `registration_mode != "open"`, and then the page shows the "Closed beta" marker and the waitlist
 form; under `"open"` it may offer sign-up instead (`frontend`'s choice). This contract adds no field
-to `AuthConfigResponse`. The auth proxy bypasses this one read alongside `POST /api/waitlist`, `/`
-and the SPA's static assets.
+to `AuthConfigResponse`. It is one of the unauthenticated landing reads, alongside
+`POST /api/waitlist`, `/` and the SPA's static assets.
 
 **`POST /api/waitlist`.** `WaitlistJoinRequest` is a Pydantic model with
 `model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")`, so every string is trimmed
@@ -1232,7 +1232,7 @@ and the SPA's static assets.
 - **What is kept beyond the form (`safety` A3; for the page's privacy line).** The table stores
   only the form fields, the status, the invite link and the timestamps above. Separately,
   `AccessLogMiddleware` logs every request's method, path, status, duration, time and client
-  address (`client_ip`), and the auth proxy in front logs the same for the requests it passes. No
+  address (`client_ip`), and the reverse proxies in front log the same for the requests they pass. No
   retention period for these logs is documented for the self-hosted deployment, so the page must
   not promise one: it says the server and proxy logs record the IP address and time of each
   request, to prevent abuse. Suggested copy: "The waitlist stores only what you enter here. Our
@@ -1274,10 +1274,10 @@ existing `DELETE /api/admin/waitlist/{entry_id}`.
   email field and the same hidden `website` honeypot, posts to this route, and on `202` shows one
   fixed message whatever the outcome: "If that address is on the waitlist, it will be removed."
   On `429` and `503` it shows the same messages as the submit form.
-- `safety`: this is a third route past the auth proxy. It must be classified in
-  `tests/safety/test_beta_public_surface.py` (`PROXY_BYPASS_ROUTES`, its response fields
-  `{"status"}`, the limit and key pins) and added to the BETA-OPS path list (exact path, `POST`
-  only) before the operator opens it. `backend` adds it to `PUBLIC_BY_DESIGN` in the unit authn
+- `safety`: this is the third unauthenticated landing route. It is classified in
+  `tests/safety/test_beta_public_surface.py` (`LANDING_ROUTES`, its response fields
+  `{"status"}`, the limit and key pins). The public hostname has no auth proxy (ADR 0008
+  amendment (d)), so the route's own limits and constant response are its controls. `backend` adds it to `PUBLIC_BY_DESIGN` in the unit authn
   guard.
 **Metrics** (defined in `app/services/waitlist_service.py`, default registry, exported on
 `/metrics`; label values are exactly the listed literals, never an address or an id):
