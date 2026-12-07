@@ -309,12 +309,47 @@ class TestCalendarApi:
         assert (await client.post("/api/calendar/webhook")).status_code == 400
         user = await make_user()
         sync = await _sync(db_session, user, direction="pull")
-        with _patch_google(FakeGoogle()):
+        fake = FakeGoogle()
+        with _patch_google(fake):
             ok = await client.post(
                 "/api/calendar/webhook",
-                headers={"x-goog-channel-id": sync.id, "x-goog-resource-id": "r"},
+                headers={
+                    "x-goog-channel-id": sync.id,
+                    "x-goog-resource-id": "r",
+                    "x-goog-channel-token": gcal_service.channel_token_for(sync.id),
+                },
             )
         assert ok.status_code == 200
+        assert len(fake.list_kwargs) == 1
+
+    async def test_webhook_with_missing_or_wrong_token_is_rejected_without_pulling(
+        self, client_factory, make_user, db_session
+    ):
+        client = client_factory()
+        user = await make_user()
+        sync = await _sync(db_session, user, direction="pull")
+        base = {"x-goog-channel-id": sync.id, "x-goog-resource-id": "r"}
+        fake = FakeGoogle(items=[{"id": "w9", "summary": "must not land"}])
+        with _patch_google(fake):
+            missing = await client.post("/api/calendar/webhook", headers=base)
+            wrong = await client.post(
+                "/api/calendar/webhook",
+                headers={**base, "x-goog-channel-token": "not-the-token"},
+            )
+            # a token minted for a different channel must not authorize this one
+            foreign = await client.post(
+                "/api/calendar/webhook",
+                headers={
+                    **base,
+                    "x-goog-channel-token": gcal_service.channel_token_for(generate_id()),
+                },
+            )
+        assert (missing.status_code, wrong.status_code, foreign.status_code) == (401, 401, 401)
+        assert fake.list_kwargs == []
+        rows = await db_session.execute(
+            select(CalendarEvent).where(CalendarEvent.calendar_sync_id == sync.id)
+        )
+        assert rows.scalars().all() == []
 
 
 class TestIcsAndTaskPlan:

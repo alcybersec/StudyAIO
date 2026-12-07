@@ -12,6 +12,7 @@ from app.api.calendar_schemas import (
     CalendarSyncStatusResponse,
 )
 from app.api.deps import get_current_user_or_default
+from app.core.auth_metrics import GCAL_WEBHOOK_REJECTED_TOTAL
 from app.core.database import get_session
 from app.core.exceptions import CalendarSyncError
 from app.core.rate_limit import limiter
@@ -99,6 +100,15 @@ async def webhook(
 
     if not channel_id:
         return Response(status_code=400)
+
+    # Verified before any lookup, so the answer is the same whether or not the
+    # sync id exists. 401 (not 2xx) so a mis-registered channel is visible to
+    # the sender; Google does not retry 4xx.
+    token = request.headers.get("x-goog-channel-token")
+    if not gcal_service.verify_channel_token(channel_id, token):
+        GCAL_WEBHOOK_REJECTED_TOTAL.inc()
+        logger.warning("gcal_webhook_rejected", reason="bad_token" if token else "missing_token")
+        return Response(status_code=401)
 
     await gcal_service.handle_gcal_webhook(session, channel_id, resource_id)
     await session.commit()

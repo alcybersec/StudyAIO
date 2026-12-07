@@ -13,3 +13,9 @@ AUTH_HARDENING_TOTAL = Counter(
     "Auth requests refused or equalised by a hardening control, by outcome.",
     ["outcome"],
 )
+
+#: Unlabelled on purpose: the missing/wrong split lives in the structured log.
+GCAL_WEBHOOK_REJECTED_TOTAL = Counter(
+    "studyaio_gcal_webhook_rejected_total",
+    "Calendar push notifications refused for a missing or wrong channel token.",
+)
