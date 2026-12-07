@@ -1,20 +1,22 @@
-"""BETA-07/BETA-08: what the app's own authentication relies on behind and past the proxy.
+"""BETA-07/BETA-08/BETA-REC: the app's own authentication is the internet boundary.
 
-BETA-07 reviewed opening the sign-up and sign-in funnel past the auth proxy. The
-user then ruled (2026-12-05, ADR 0008 amendment (c)) that the funnel stays CLOSED:
-invitees still pass the proxy. The auth hardening the review asked for shipped
-anyway as BETA-08, as defence in depth. The record is in
-``docs/security/threat-model.md`` § 5 (BETA-07 and BETA-06c). The route tiers are
-classified in ``test_beta_public_surface.py`` (``FUNNEL_ROUTES``).
+BETA-07 reviewed the sign-up and sign-in funnel as if it would be opened past an
+auth proxy. BETA-REC (2026-12-07, ADR 0008 amendment (d)) found that the public
+hostname has no auth proxy at all: login, invite registration, password reset and
+the OAuth routes were already internet-facing, gated only in the app
+(``REGISTRATION_MODE=invite``). The auth hardening BETA-07 asked for shipped as
+BETA-08 and is deployed; it is load-bearing, not defence in depth. The record is
+in ``docs/security/threat-model.md`` § 5 (BETA-07, BETA-06c and BETA-REC). The
+route tiers are classified in ``test_beta_public_surface.py`` (``FUNNEL_ROUTES``).
 
-This file pins what must stay true whether or not the funnel is ever opened.
 F1-F4 began as strict ``xfail`` pins and were unmarked when BETA-08 landed; each is
 now behavioural, so reverting its fix fails here.
 
 Already true (plain tests):
 
 * every admin power is under ``/api/admin/``, and everything there needs the
-  admin role, so the proxy can keep the whole admin API closed with one rule;
+  admin role (and, F4, MFA), so one prefix carries every admin power and the
+  app's role check guards all of it;
 * the credential routes carry their per-address limits (ceilings: SEC-10);
   the token-only routes take a 256-bit single-use token;
 * auth cookies are ``HttpOnly``, ``SameSite=lax`` and ``Secure`` from settings;
@@ -33,6 +35,10 @@ forgot-password timing oracle, F3 OAuth sign-up ignoring ``REGISTRATION_MODE``, 
 admin MFA enforced in code; A1 the per-recipient reset cooldown, A2 the login
 password ceiling, A3 the https/insecure-cookie startup refusal; and the
 ``studyaio_auth_hardening_total`` counter's closed outcome set.
+
+BETA-REC (plain tests): the OAuth routes, which BETA-07 meant to keep behind the
+proxy, refuse to start a flow for an unconfigured provider, and the callback's
+"sign-up refused" and "link required" outcomes are indistinguishable.
 """
 
 from __future__ import annotations
@@ -114,11 +120,11 @@ def no_overrides_left():
     _app().dependency_overrides.clear()
 
 
-# ── the admin API is one proxy rule ─────────────────────────────────────
+# ── every admin power is under one guarded prefix ──────────────────────
 
 
 def test_beta07_every_admin_power_lives_under_api_admin():
-    """The proxy keeps ``/api/admin/*`` closed; that must cover every admin power."""
+    """``/api/admin/*`` is public and answers 401; every admin power must live behind its guard."""
     outside, unguarded = [], []
     for route in api_routes(_app()):
         roles = _roles(route)
@@ -575,3 +581,65 @@ def test_floor2_auth_hardening_counter_labels_only_outcome_with_literal_values()
             assert value.value in AUTH_HARDENING_OUTCOMES, where
             used.add(value.value)
     assert used == AUTH_HARDENING_OUTCOMES, f"outcomes declared but never counted: {used}"
+
+
+# ── the OAuth routes face the internet (BETA-REC) ───────────────────────
+#
+# BETA-07 asked for ``/api/auth/oauth/*`` to stay behind the auth proxy (C3).
+# BETA-REC found that the public hostname has no auth proxy, so the OAuth routes
+# have been internet-facing all along. The controls that hold are the app's own:
+# with no provider configured no flow can start, F3 refuses a new identity in
+# ``invite`` mode, and a refusal never says why.
+
+
+@pytest.mark.parametrize("provider", ["google", "github"])
+async def test_betarec_oauth_redirect_refuses_an_unconfigured_provider(provider, no_overrides_left):
+    """No client id: 400, no redirect to the provider, no state cookie."""
+    from app.api import auth
+    from app.core import oauth
+
+    with (
+        patch.object(oauth.settings, "google_client_id", ""),
+        patch.object(oauth.settings, "github_client_id", ""),
+        patch.object(auth, "store_oauth_state", AsyncMock()),
+    ):
+        async with _client() as client:
+            resp = await client.get(f"/api/auth/oauth/{provider}", follow_redirects=False)
+    assert resp.status_code == 400
+    assert "location" not in resp.headers
+    assert "set-cookie" not in resp.headers
+
+
+async def test_betarec_oauth_callback_refusals_are_indistinguishable(no_overrides_left):
+    """The F3 refusal and link-required answer alike, so the callback is no address oracle."""
+    from app.api import auth
+    from app.core.exceptions import OAuthAccountLinkRequiredError, RegistrationClosedError
+    from app.core.oauth import OAuthUserInfo
+
+    info = OAuthUserInfo(
+        provider_user_id="pid-1",
+        email="someone@example.com",
+        name=None,
+        avatar_url=None,
+        email_verified=True,
+    )
+    seen = []
+    for exc in (RegistrationClosedError(), OAuthAccountLinkRequiredError("linked")):
+        with (
+            patch.object(auth, "state_matches_cookie", return_value=True),
+            patch.object(auth, "validate_oauth_state", AsyncMock(return_value=True)),
+            patch.object(auth, "exchange_code_for_token", AsyncMock(return_value="tok")),
+            patch.object(auth, "fetch_userinfo", AsyncMock(return_value=info)),
+            patch.object(auth.user_service, "create_or_link_oauth", AsyncMock(side_effect=exc)),
+        ):
+            async with _client() as client:
+                resp = await client.get(
+                    "/api/auth/oauth/google/callback?code=c&state=s", follow_redirects=False
+                )
+        # A cleared cookie carries ``expires=<now>``; drop it so a second boundary
+        # between the two requests cannot fail the comparison.
+        cookies = [re.sub(r"expires=[^;]*; ", "", c) for c in resp.headers.get_list("set-cookie")]
+        seen.append((resp.status_code, resp.headers.get("location"), cookies))
+    assert seen[0] == seen[1], seen
+    assert seen[0][0] == 302, seen[0]
+    assert seen[0][1] == "/login?error=oauth_failed", seen[0]

@@ -786,17 +786,18 @@ made a rolling 24 h, or the quota moved before it; `_find_in_flight` unscoped; t
 `require_ai_consent` removed (two floor-3 tests); recovery writing an extra column; the
 recovery task name used in `app/api/`.
 
-## BETA: the public surface past the auth proxy (ADR 0008), floors 1, 2, 4
+## BETA: the app's unauthenticated surface (ADR 0008), floors 1, 2, 4
 
-`test_beta_public_surface.py`, BETA-06. BETA-OPS opens `GET /api/auth/config` and `POST /api/waitlist` past
-the auth proxy, with the SPA shell. Every other route stays behind the proxy. The operator path list is in
-`docs/security/threat-model.md` § 5, 2026-12-05.
+`test_beta_public_surface.py`, BETA-06, corrected by BETA-REC. The public hostname has no auth proxy
+(ADR 0008 amendment (d)): every unauthenticated route faces the internet, and each is classified by
+the in-app control it relies on. The record is `docs/security/threat-model.md` § 5 (BETA-06,
+BETA-06c, BETA-REC).
 
 | Test | Fails when |
 |---|---|
-| `test_beta_every_unauthenticated_route_is_classified_for_the_proxy` | An API route whose dependency tree resolves no caller is in neither `PROXY_BYPASS_ROUTES` nor `BEHIND_PROXY_UNAUTHENTICATED`, or a classified route has gained auth (stale). Independent of the unit guard's `PUBLIC_BY_DESIGN`: an entry there does not open a route here. |
-| `…::test_beta_the_proxy_bypass_is_exactly_two_routes` | The bypass set grows past `GET /api/auth/config` and `POST /api/waitlist`. |
-| `…::test_beta_bypass_routes_return_only_their_pinned_fields[...]` | Either opened route loses its unauthenticated status or its typed response model, or the model's field set changes (a new field reaches the internet). |
+| `test_beta_every_unauthenticated_route_is_classified` | An API route whose dependency tree resolves no caller is in none of `LANDING_ROUTES`, `FUNNEL_ROUTES` and `OTHER_UNAUTHENTICATED` (each entry names its in-app control), or a classified route has gained auth (stale). Independent of the unit guard's `PUBLIC_BY_DESIGN`. Revert-checked (BETA-REC): an unclassified `demo-login` fails here. |
+| `…::test_beta_the_landing_surface_is_exactly_three_routes` | The landing set is anything but `GET /api/auth/config`, `POST /api/waitlist` and `POST /api/waitlist/removal-requests`, or two tiers share a route. |
+| `…::test_beta_landing_routes_return_only_their_pinned_fields[...]` | A landing route loses its unauthenticated status or its typed response model, or the model's field set changes (a new field reaches the internet). |
 | `…::test_beta_waitlist_submit_resolves_no_caller_and_reads_no_cookie` | The submit reads `request.cookies` or gains a query or cookie parameter. |
 | `…::test_beta_waitlist_limit_keys_on_the_resolved_transport_peer` | The limiter's key is anything but `get_remote_address` (`request.client.host`, as resolved by uvicorn's trusted proxy-header layer). A key that parsed `X-Forwarded-For` itself would let a caller pick its own bucket. |
 | `…::test_beta_waitlist_limit_fails_closed` | `/api/waitlist` leaves `FAIL_CLOSED_PREFIXES`, or the admin waitlist path is caught by it. |
@@ -809,15 +810,16 @@ the auth proxy, with the SPA shell. Every other route stays behind the proxy. Th
 | `…::test_floor4_a_waitlist_entry_is_not_content` | `WaitlistEntry` enters `CONTENT_MODELS`, which would make account-deletion and admin deletes floor-4 breaches. ADR 0008 § Amendment 9 says an entry is neither an upload nor generated content. |
 | `…::test_floor4_waitlist_deletes_touch_only_their_own_table_and_no_storage` | `waitlist_service` imports storage, `os`, `shutil`, `pathlib` or a model other than `WaitlistEntry`, or a delete in `delete_entry`/`delete_by_email` targets anything but `WaitlistEntry.__table__`. |
 | `…::test_floor4_account_deletion_removes_the_entry_before_the_users_row` | `delete_user_account` stops calling `waitlist_service.delete_by_email(..., reason="account_deletion")`, or calls it after deleting the users row its email is read from. Same transaction: the contract test `test_account_deletion_deletes_the_waitlist_entry_in_the_same_transaction`. |
-| `…::test_beta07_the_funnel_tier_is_exactly_the_reviewed_routes` | The BETA-07 `FUNNEL_ROUTES` tier (login, register, logout, refresh, forgot, reset, verify-email; **not opened until the BETA-07 conditions hold**) grows, or gains an OAuth or demo route. |
+| `…::test_beta07_the_funnel_tier_is_exactly_the_reviewed_routes` | The BETA-07 `FUNNEL_ROUTES` tier (login, register, logout, refresh, forgot, reset, verify-email; internet-facing since before BETA, gated by invite-only registration and BETA-08) grows, or gains an OAuth or demo route. |
 
-### BETA-07: the sign-up funnel past the auth proxy
+### BETA-07, BETA-08, BETA-REC: the app's own authentication is the internet boundary
 
-`test_beta07_signup_funnel.py`. The checklist and path tiers are in `docs/security/threat-model.md` § 5, 2026-12-05, BETA-07.
+`test_beta07_signup_funnel.py`. The review is `docs/security/threat-model.md` § 5, BETA-07, with BETA-08 in
+BETA-06c item 6 and the corrected exposure in BETA-REC.
 
 | Test | Fails when |
 |---|---|
-| `test_beta07_every_admin_power_lives_under_api_admin` | A route needing the admin role lives outside `/api/admin/`, or a route under it lacks `require_role("admin")`. Proxy rule C4 rests on this. |
+| `test_beta07_every_admin_power_lives_under_api_admin` | A route needing the admin role lives outside `/api/admin/`, or a route under it lacks `require_role("admin")`. `/api/admin/*` is public (401 anonymous); the role check and F4 are its only gate. |
 | `…::test_beta07_credential_routes_carry_a_per_address_limit[...]` | Login, register, forgot, reset or resend-verification loses its limit (ceilings: `test_sec10_auth_rate_limit.py`). |
 | `…::test_beta07_token_routes_take_a_256_bit_single_use_token` | Magic-link tokens become shorter than 43 url-safe characters or repeat (`verify-email` has no limit). |
 | `…::test_beta07_auth_cookies_are_httponly_lax_and_secure_from_settings` | An auth cookie drops `HttpOnly`, `SameSite` lax/strict or `secure=settings.cookie_secure`, or a cookie is set outside `app/api/auth.py`. |
@@ -828,13 +830,17 @@ the auth proxy, with the SPA shell. Every other route stays behind the proxy. Th
 | `…::test_beta07_login_message_is_the_same_for_unknown_and_wrong_password` | Unknown address, OAuth-only account and wrong password get different messages. |
 | `…::test_beta07_forgot_password_answers_alike_for_unknown_and_known` | Status or body differs by whether the account exists. |
 | `…::test_beta07_spa_shell_keeps_its_security_headers` | nginx loses server-level `X-Frame-Options DENY`, `frame-ancestors 'none'`, `form-action 'self'` or the referrer policy, or `location /` declares an `add_header` (which drops them all for `index.html`). |
-| `…::test_beta07_login_costs_one_password_verify_whatever_the_address` | **Strict xfail, F1 / C1.** Flips when an unknown address costs one verify. |
-| `…::test_beta07_forgot_password_does_not_send_mail_inline` | **Strict xfail, F2 / C2.** Flips when the send leaves the request path. |
-| `…::test_beta07_oauth_sign_up_respects_registration_mode` | **Strict xfail, F3 / C3.** Flips when OAuth sign-up consults `REGISTRATION_MODE`. |
-| `…::test_beta07_admin_role_requires_mfa` | **Strict xfail, F4** (advisory while `/api/admin/*` stays behind the proxy). |
+| `…::test_beta08_f1_login_costs_one_password_verify_whatever_the_address[...]` | F1 / C1: an unknown address or a password-less account skips the Argon2id verify. |
+| `…::test_beta08_f2_forgot_password_sends_mail_after_the_response` | F2 / C2: the reset mail is no longer queued as a background task. |
+| `…::test_beta08_f3_oauth_creates_no_user_unless_registration_is_open[...]` | F3: a new OAuth identity creates a user in `invite` or `closed` mode. |
+| `…::test_beta08_f4_admin_role_requires_mfa`, `…::test_beta08_f4_admin_mfa_is_on_by_default_and_answers_403` | F4: an admin without MFA passes `require_role("admin")`, or `ADMIN_REQUIRE_MFA` stops defaulting to true. Load-bearing since BETA-REC. |
+| `…::test_beta08_a1_*`, `…::test_beta08_a2_*`, `…::test_beta08_a3_*` | A1 reset cooldown, A2 login password ceiling, A3 https-with-insecure-cookies startup refusal (as named). |
+| `…::test_floor2_auth_hardening_counter_labels_only_outcome_with_literal_values` | `studyaio_auth_hardening_total` gains a label or a non-literal or undeclared outcome. |
+| `…::test_betarec_oauth_redirect_refuses_an_unconfigured_provider[...]` | With no client id, `GET /api/auth/oauth/{provider}` answers anything but 400, or redirects, or sets a cookie. Revert-checked: dropping the client-id check in `core/oauth.py` gives 302. |
+| `…::test_betarec_oauth_callback_refusals_are_indistinguishable` | The callback answers an F3 refusal and a link-required refusal differently (status, location or cookies), which would make it an address oracle. Revert-checked: splitting the `except` gives two locations. |
 
-Each strict xfail was confirmed with `--runxfail` to fail on its own assertion (no verify call; the inline
-`await deliver_password_reset`; no `registration_mode`; no `mfa_enabled`), not on an error.
+The F1-F4 pins began as strict xfails (each confirmed with `--runxfail` to fail on its own assertion) and
+were replaced by these behavioural pins when BETA-08 landed, each watched failing with its fix reverted.
 
 ## Coverage
 

@@ -1,6 +1,6 @@
 # StudyAIO threat model
 
-**Owner:** `safety` · **First written:** 2026-10-11 (M32 gate) · **Last delta:** 2026-12-05 (BETA-06c, removal route and the invite-path ruling)
+**Owner:** `safety` · **First written:** 2026-10-11 (M32 gate) · **Last delta:** 2026-12-07 (BETA-REC, the real public exposure)
 
 This is a living document. Every gate's Floors file links to it and adds a dated delta (§5).
 The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
@@ -28,10 +28,11 @@ The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
 
 ## 2. Actors
 
-- **Anonymous internet caller.** Reaches the reverse proxy, then `ui` and `api`. On prod, registration is invite-only.
-  From BETA-OPS on, the auth proxy lets this caller through to the SPA shell, `GET /api/auth/config`,
-  `POST /api/waitlist` and `POST /api/waitlist/removal-requests` and to nothing else (§5, 2026-12-05,
-  BETA-06 and BETA-06c). The sign-up funnel stays behind the proxy (user ruling, 2026-12-05).
+- **Anonymous internet caller.** Reaches the app on the public hostname through a CDN edge and two reverse
+  proxies, with **no auth proxy** in the path (deliberate; §5, 2026-12-07, BETA-REC). Every route is
+  reachable; the app's own authentication is the boundary. On prod, registration is invite-only
+  (`REGISTRATION_MODE=invite`) and no OAuth provider is configured. The internal hostname is behind an
+  auth proxy and admin-only; it is not this caller's path.
 - **Authenticated user (tenant).** Can be malicious toward other tenants (floor 1) or toward the operator's budget.
 - **Uploaded content.** This is attacker-controlled text that reaches the AI (prompt injection) and the parsers
   (PDF, DOCX and PPTX parsing in the worker pools, non-root uid 999 since SEC-006).
@@ -53,7 +54,7 @@ The floors are quoted in `docs/strategy.md` §6. The floor-to-test map is
 | B8 | Cost | Per-user quota, global daily ceilings and metering on upload, batch, retry, reclassify, merge, review-resolve, CourseOps, chat, Q&A, concepts and, since `421dfa9`, the instance-provider path of `POST /api/settings/test-ai` (QUOTA-01/COST-01, M32 G1). Every ADR 0003 request-time site's route checks the caller's quota before the spend and records against the caller (`test_floor3_request_time_ai_quota.py`) | Own-credential test-ai is rate limited (5/min) but not quota-checked, by design: it spends the user's money. Concepts records only a successful call; a failed provider call there is not metered |
 | B9 | CI/CD → prod | Images by SHA from GHCR. `deploy.sh` refuses without the encryption key (exit 68) or without a good pre-migration dump (exit 67), and migrates in a one-off container before start (R-028). `dependency-audit` CI job (pip-audit on the lock, npm audit high/critical; allowlist empty) | Since `8c64d1c` the key check runs the image's own `secret_box.check_startup()` (validity and test-key refusal) and `pip-audit` is pinned (`2.10.1`). The host's `deploy.sh` is a manually installed copy and can drift from the repo |
 | B10 | Telegram → bot webhook | Since SEC-015, `X-Telegram-Bot-Api-Secret-Token` is checked with `hmac.compare_digest` against `TELEGRAM_WEBHOOK_SECRET` before anything runs. Unset on a multi-user instance means every call is refused. An authentic update can only pair its chat with the row whose digest matches a `/start` code (SEC-014). Pinned in `test_floor2_telegram_webhook_secret.py` | Single-user with no secret accepts (ruled acceptable, SEC-015 §3). F1 and F2 are fixed: `configure_logging` caps every URL- or credential-logging library (`httpx`, `httpcore`, `googleapiclient`, `stripe`, `requests_oauthlib`, `oauthlib`, `botocore`, `boto3`, `urllib3`) at `WARNING` whatever `LOG_LEVEL` says. The secret must be 32-256 chars of `[A-Za-z0-9_-]` or the app refuses to start. Pairing codes never expire (R-048) |
-| B11 | Internet (past the auth proxy) → SPA shell, `GET /api/auth/config`, `POST /api/waitlist`, `POST /api/waitlist/removal-requests` (ADR 0008, BETA) | The only API routes the proxy bypasses. Every unauthenticated route is classified as opened or kept behind the proxy, and the three opened routes' response fields are pinned (`test_beta_public_surface.py`). Both waitlist routes answer one constant `202 {"status": "received"}` whatever happened. The submit is `INSERT … ON CONFLICT DO NOTHING`, so the first write wins; the removal request is one flag-only `UPDATE … WHERE removal_requested_at IS NULL` and deletes nothing. Per network (`waitlist_client_key`: the resolved peer, IPv6 by its /64): submit `5/minute;30/hour`, removal `3/minute;10/hour`; plus one shared bucket on the submit, `200/hour;2000/day`. All fail closed (`503`). No mail, task or AI call on either public trigger. Admin list, invite and delete are `require_role("admin")`. No submitted value in a log line or metric label | The per-network key is only as good as `FORWARDED_ALLOW_IPS` and the proxy chain (B1). A holder of a /48 or wider has many /64 buckets; the global ceiling bounds the inserts they can make, not the removal flags. The global ceiling lets a flood lock out real visitors for up to a day (accepted: a waitlist outage harms no data). A duplicate costs one WAL flush less than a new address (timing, §5). Anyone who knows an address can flag its entry for removal; an admin acts on the flag. The access log records the caller's address and time, which the table does not |
+| B11 | Internet → the app's unauthenticated surface: the landing routes `GET /api/auth/config`, `POST /api/waitlist`, `POST /api/waitlist/removal-requests` (ADR 0008, BETA), the sign-in funnel, OAuth, webhooks and probes | No auth proxy on the public hostname (BETA-REC). Every unauthenticated route is classified with the in-app control it relies on, and the three landing routes' response fields are pinned (`test_beta_public_surface.py`). The funnel rests on invite-only registration and BETA-08 (F1-F4, A1-A3), which are load-bearing (`test_beta07_signup_funnel.py`). Both waitlist routes answer one constant `202 {"status": "received"}` whatever happened. The submit is `INSERT … ON CONFLICT DO NOTHING`, so the first write wins; the removal request is one flag-only `UPDATE … WHERE removal_requested_at IS NULL` and deletes nothing. Per network (`waitlist_client_key`: the resolved peer, IPv6 by its /64): submit `5/minute;30/hour`, removal `3/minute;10/hour`; plus one shared bucket on the submit, `200/hour;2000/day`. All fail closed (`503`). No mail, task or AI call on either public trigger. Admin list, invite and delete are `require_role("admin")`. No submitted value in a log line or metric label | The per-network key is only as good as `FORWARDED_ALLOW_IPS` and the proxy chain (B1); the client address arrives from the CDN edge and cannot be forged by a client (BETA-REC item 1). A holder of a /48 or wider has many /64 buckets; the global ceiling bounds the inserts they can make, not the removal flags. The global ceiling lets a flood lock out real visitors for up to a day (accepted: a waitlist outage harms no data). A duplicate costs one WAL flush less than a new address (timing, §5). Anyone who knows an address can flag its entry for removal; an admin acts on the flag. The access log records the caller's address and time, which the table does not |
 
 ## 4. Out of scope or accepted
 
@@ -490,10 +491,15 @@ edits and the UI (`LandingPage`, `components/landing/*`, `WaitlistPanel`, `Prote
 `services/app/tests/safety/test_beta_public_surface.py`. Verdict: APPROVE, with the operator
 conditions in item 9.
 
-1. **What changes.** For the first time a request can reach the app without passing the auth proxy.
-   The new boundary is B11. The app's own login, MFA and registration have so far only ever faced
-   people the proxy had already admitted; BETA does **not** change that, because the login funnel
-   stays behind the proxy (item 9).
+> **Corrected by BETA-REC (2026-12-07).** This review assumed every request passed an auth proxy and
+> that BETA would open a short path list past it. The public hostname has no auth proxy: the whole
+> app, the login funnel included, already faced the internet before BETA. Items 1, 8, 9 and 10(a)
+> are corrected in place. Items 2-7 never relied on the proxy and stand. The APPROVE stands.
+
+1. **What changes.** BETA adds the landing page and the public waitlist routes (B11). This review
+   treated them as the first requests to reach the app without an auth proxy. That was wrong
+   (BETA-REC): the app's own login, MFA and registration already faced the internet, gated in the app
+   by invite-only registration.
 2. **Floor 1 holds.** `waitlist_entries` has no owner and joins `UNOWNED_TABLES` and
    `GLOBAL_TABLES`. The public route inserts and returns only `{"status": "received"}`. The three
    admin routes are `require_role("admin")`, which is the same scope as `invite_codes`. The scoping-guard exemptions
@@ -526,7 +532,8 @@ conditions in item 9.
 7. **Abuse.** The brakes are the per-IP limit (fail-closed, moving window), the honeypot, the unique
    index and the 200/254-character caps. Residuals: (a) a validation failure is answered before the
    limiter counts, so `422` traffic is unthrottled, although it writes nothing; (b) request bodies
-   are read in full before validation, so the body-size cap is the proxy's job; (c) an IPv6 client
+   are read in full before validation, so the body-size cap is the reverse proxy's job (optional
+   hardening, BETA-REC item 5); (c) an IPv6 client
    controls a /64, which is 2^64 separate buckets; (d) there is no global ceiling, so a botnet can fill the table, though only an admin ever sees it
    and every row can be deleted; (e) first write wins, so someone who knows an address can
    pre-register it with a junk name before its owner does. The admin sees the junk, but the invite email
@@ -537,10 +544,13 @@ conditions in item 9.
    panel only as React text and attributes, never as HTML. The SPA bundle is the same for every path,
    so opening `/` publishes the code of every page, admin pages included. That is acceptable because the API enforces
    every role. The shell must have `GET /api/auth/config`: if that route is blocked, the client treats the
-   instance as self-hosted and renders the app shell (whose API calls then fail at the proxy), not
-   the landing page. An anonymous visitor's `GET /api/auth/me` (and the `POST /api/auth/refresh` it
-   triggers) are expected to fail at the proxy; the client then treats the visitor as signed out.
-9. **BETA-OPS: operator path list for the auth proxy.** Open these and nothing else. Match each one
+   instance as self-hosted and renders the app shell (whose API calls then answer 401), not the
+   landing page. An anonymous visitor's `GET /api/auth/me` (and the `POST /api/auth/refresh` it
+   triggers) answer 401 from the app; the client then treats the visitor as signed out.
+9. **BETA-OPS: operator path list for the auth proxy. Withdrawn by BETA-REC.** There is no auth
+   proxy on the public hostname, so there is nothing to open and nothing to keep closed; both tables
+   below are kept only as the record of what was reviewed. The conditions that still apply are
+   re-assessed in BETA-REC item 3. As reviewed: open these and nothing else. Match each one
    as an exact path, with the method restricted, after the proxy's own path normalisation; never
    use a prefix or regex on `/api/`:
 
@@ -584,23 +594,25 @@ conditions in item 9.
      `studyaio_login_throttle_unavailable_total`. A rising `honeypot` or `created` rate is the cue
      for item 10(b).
 
-   **Opening the login funnel is a separate decision.** If the operator later opens `/api/auth/*`
-   (for example so that invitees can register, item 10(a)), the app's own auth becomes the internet
-   boundary, and that needs its own `safety` review. The preconditions to review then are: per-IP
+   **Opening the login funnel is a separate decision.** [BETA-REC: it was already open; the review
+   asked for here is BETA-07, and its conditions are re-assessed in BETA-REC item 3.] If the operator
+   later opens `/api/auth/*` (for example so that invitees can register, item 10(a)), the app's own
+   auth becomes the internet boundary, and that needs its own `safety` review. The preconditions to review then are: per-IP
    limits on every credential route keyed on the real client address, failing closed (SEC-10, in
    place); the per-account login throttle (in place, fails open by design); MFA required for every
    admin account, enforced by an operator check because the app does not enforce it; registration
    kept invite-only; `forgot-password` and `resend-verification` reviewed as public mail triggers;
    OAuth callback URLs restricted to the public origin; `OPENAPI_ENABLED=false`.
 10. **Advisory findings (non-blocking).**
-    (a) An invite links to `/register?invite=…`, which is behind the proxy. A waitlisted person has no proxy
-    account, so the invite cannot be redeemed as BETA-OPS stands. The operator must either provision
-    proxy access per invitee or take the login-funnel decision in item 9. This is a functional gap and
-    the Orchestrator's call, not a floor.
+    (a) ~~An invite links to `/register?invite=…`, which is behind the proxy.~~ **Withdrawn by BETA-REC:**
+    `/register` is public, so an invitee redeems the link on the public site. There is no gap and no
+    proxy account to provision.
     (b) `backend`: add a global ceiling on waitlist inserts (for example a second limit keyed on a
-    constant) and an IPv6 /64 key for the public route, so the brake does not rest on the proxy alone.
+    constant) and an IPv6 /64 key for the public route, so the brake does not rest on an edge limit
+    (done in BETA-03b, BETA-06c item 5).
     (c) `frontend`: the privacy line says "We store only what you enter here", but the access log
-    also records the submitter's IP address and time (`AccessLogMiddleware`), and so does the proxy.
+    also records the submitter's IP address and time (`AccessLogMiddleware`), and so do the reverse
+    proxies.
     Reword it, for example to "The waitlist stores only what you enter here; our server logs keep your IP
     address briefly to stop abuse", and add the contact address (the `TODO(BETA-04)`) before launch:
     erasure for someone with no account depends on it.
@@ -610,18 +622,22 @@ conditions in item 9.
 
 ### 2026-12-05, BETA-07 (the sign-up funnel past the auth proxy)
 
-> **Superseded in outcome by the user ruling of 2026-12-05 (BETA-06c, below): the funnel stays closed.**
-> Neither Tier F nor Tier A is opened. The review below stands as the record of what opening would need.
-> Findings F1-F4 and the advisories A1 (reset cooldown), A2 (login password ceiling) and A3 (secure-cookie
-> startup check) are **resolved by BETA-08** (BETA-06c item 6); `/api/auth/oauth/*` stays behind the proxy
-> regardless.
+> **Corrected by BETA-REC (2026-12-07).** The 2026-12-05 ruling that set this review aside ("the funnel
+> stays closed behind the proxy", BETA-06c item 1) rested on a false premise. The public hostname has no
+> auth proxy, so Tier F and Tier A were both open before this review was written: it describes the
+> deployed exposure, not a future one. Its required conditions C1 and C2 (F1, F2) are met, and F3, F4
+> and A1-A3 are resolved too (BETA-08, BETA-06c item 6), all deployed. They are **load-bearing**. The
+> parts that assumed a proxy (item 3 entirely; C3's "stays closed", C4's "`/api/admin/*` stays behind
+> the proxy", C6's deny list and decoding test; "`/api/auth/oauth/*` stays behind the proxy") do not
+> hold and are re-assessed against the app's own controls in BETA-REC item 3.
 
 On 2026-12-05 the user chose to open the sign-up funnel past the auth proxy, so that people invited from the
 waitlist can register. This resolves BETA-06 finding 10(a). It makes the app's own authentication the internet
-boundary for the first time. Reviewed `task/BETA-landing-waitlist` @ `4abb987`. Pins:
+boundary for the first time [BETA-REC: it already was]. Reviewed `task/BETA-landing-waitlist` @ `4abb987`. Pins:
 `services/app/tests/safety/test_beta07_signup_funnel.py`, plus the `FUNNEL_ROUTES` tier in
 `test_beta_public_surface.py`. Verdict: **APPROVE-WITH-CONDITIONS** (item 5). Until every condition holds,
-the funnel stays closed.
+the funnel stays closed. [BETA-REC: the funnel was never closed; the required conditions C1 and C2 are met
+and deployed, and the verdict is re-stated in BETA-REC item 6.]
 
 1. **The funnel alone is not enough.** After registering or signing in, the SPA goes to `/` and calls the
    whole user API: courses, uploads, study, settings and so on. A person with no proxy account who passes
@@ -633,7 +649,9 @@ the funnel stays closed.
    Tier A is safe to open on the app's side. Every route outside `PUBLIC_BY_DESIGN` answers 401 without a
    session (unit `test_endpoint_authn_guard.py`), and floor 1 scopes every owned row to the caller. Tier A
    moves the proxy from **allow-list** to **deny-list**, so the deny list in item 3 becomes load-bearing.
-   Opening Tier F without Tier A is safe but useless to an invitee.
+   Opening Tier F without Tier A is safe but useless to an invitee. [BETA-REC: on the public hostname
+   both tiers are open and there is no allow list or deny list. The app-side argument above is the
+   control that holds.]
 2. **Tier F: open in addition to BETA-06.** Exact path, with the method restricted. Query strings pass
    through: `?invite=`, `?token=`, `?error=`, `?mfa=`.
 
@@ -652,7 +670,9 @@ the funnel stays closed.
 
    MFA enrolment (`/api/auth/mfa/setup`, `/mfa/verify`, `/mfa/disable`), `/api/auth/consent`, `PUT /api/auth/me`,
    `/api/auth/change-password` and `/api/auth/account*` are Settings and app calls, so they belong to Tier A.
-3. **Stays closed in either tier.** Use a prefix deny, matched on the path **after** the proxy has percent-decoded
+3. **Stays closed in either tier. Withdrawn by BETA-REC:** there is no proxy deny list on the public
+   hostname, and every path below is reachable. The app-side control for each is in BETA-REC item 3.
+   As reviewed: use a prefix deny, matched on the path **after** the proxy has percent-decoded
    and normalised it. Uvicorn decodes `%61` to `a` before routing, so a raw-path deny on `/api/admin/` would
    pass `/api/%61dmin/…`.
 
@@ -671,7 +691,8 @@ the funnel stays closed.
      except in `SINGLE_USER_MODE`, behind a setting `ADMIN_REQUIRE_MFA` that defaults to true. Until
      that lands: [operator] every admin account has enrolled MFA (the admin user list shows
      `mfa_enabled`), and `/api/admin/*` stays behind the proxy. F4 is a **blocking** precondition for ever
-     opening `/api/admin/*`, and advisory while it stays closed.
+     opening `/api/admin/*`, and advisory while it stays closed. [BETA-REC: `/api/admin/*` is public and
+     answers 401 to an anonymous caller; F4 is deployed and is the blocking control it was meant to be.]
    - **OpenAPI.** [operator] `OPENAPI_ENABLED=false` (default true, `config.py:135`). The paths are also on the
      deny list.
    - **Login throttle.** [code: true] Per address: `5/minute` on login, `3/minute` on register,
@@ -712,7 +733,7 @@ the funnel stays closed.
    - **Password policy.** [code: true] 8-128 characters on register, reset and change, stored as
      Argon2id. No breached-password check (advisory). [code: change, `backend`, advisory]
      `LoginRequest.password` has no `max_length` (`services/app/app/api/auth_schemas.py:30`); add 128.
-     Meanwhile the proxy's body cap bounds it.
+     Meanwhile the proxy's body cap bounds it. [Done by A2; BETA-REC.]
    - **Cookies and CSRF.** [code: true] Every auth cookie is `HttpOnly`, `SameSite=Lax` and
      `Secure=settings.cookie_secure`, and none is set outside `app/api/auth.py`. Every JSON-body funnel
      route refuses `text/plain`, form-urlencoded and multipart bodies with 422, before any database
@@ -733,17 +754,20 @@ the funnel stays closed.
      out of cross-origin `Referer`. Advisory, `frontend`/`devops`: CSP `script-src` allows
      `'unsafe-inline'` for the theme snippet in `index.html`; replace it with a hash.
    - **Admin UI.** [code: true] The admin pages ship in the public bundle. That is fine: every admin
-     power is under `/api/admin/` and needs `require_role("admin")` (pinned both ways), and that prefix
-     stays behind the proxy.
+     power is under `/api/admin/` and needs `require_role("admin")` (pinned both ways), and, since F4, an
+     admin with MFA. [BETA-REC: the prefix is public; it is not behind a proxy.]
    - **Tokens in URLs.** [operator] Reset (1 h), verification and invite tokens travel in query
-     strings. The app's access log records the path only. The auth proxy must not log query strings on
-     `/register`, `/reset-password` and `/verify-email`, or must keep those logs briefly.
+     strings. The app's access log records the path only. The reverse proxies must not log query strings
+     on `/register`, `/reset-password` and `/verify-email`, or must keep those logs briefly.
    - **From BETA-06, now load-bearing for login.** [operator] Verify the real client address
      (two networks, and a forged `X-Forwarded-For` ignored). Set a body-size cap on
      `/api/auth/*`. Rate-limit per IPv6 /64 at the proxy. `DEMO_ENABLED=false`. Unset the OAuth client ids
-     while OAuth is closed, so the login page shows no OAuth buttons that lead into the proxy.
+     while OAuth is closed, so the login page shows no OAuth buttons that lead into the proxy. [BETA-REC:
+     the client ids are unset in prod, so no OAuth flow can start (pinned); see BETA-REC item 3, C3.]
      [code: true] The JWT secret cannot be the default (startup refuses).
-5. **Conditions to open Tier F + A** (APPROVE-WITH-CONDITIONS):
+5. **Conditions to open Tier F + A** (APPROVE-WITH-CONDITIONS). [BETA-REC: both tiers were already
+   open. C1 and C2 are met and deployed; C3, C4, C6 and C7 assumed a proxy; each is re-assessed in
+   BETA-REC item 3.]
    - **C1** (`backend`): fix F1, the login timing oracle. The strict xfail
      `test_beta07_login_costs_one_password_verify_whatever_the_address` flips.
    - **C2** (`backend`): fix F2, so forgot-password does not wait on mail. The strict xfail
@@ -765,7 +789,8 @@ the funnel stays closed.
    login `max_length`, the `COOKIE_SECURE` startup check, the CSP hash and logout CSRF.
 6. **Parallel work.** `architect` is amending `api.waitlist` for a public removal-request form and
    tighter limits. Any new unauthenticated route fails
-   `test_beta_every_unauthenticated_route_is_classified_for_the_proxy` until `safety` classifies it.
+   `test_beta_every_unauthenticated_route_is_classified` (renamed by BETA-REC) until `safety`
+   classifies it.
    That is intended: it is a new public surface and gets the same review as the submit route.
 
 ### 2026-12-05, BETA-06c (removal route, tighter brakes, and the invite-path ruling)
@@ -774,12 +799,21 @@ Reviewed `task/BETA-landing-waitlist` @ `b2da125`: BETA-03b (`POST /api/waitlist
 global ceiling on the submit, the per-network key), `api.waitlist v1` as amended, and ADR 0008
 amendment (c). Pins: `services/app/tests/safety/test_beta_public_surface.py`. Verdict: **APPROVE**.
 
-1. **User ruling, 2026-12-05: the self-service sign-up funnel stays CLOSED.** BETA-07's Tier F and
+> **Corrected by BETA-REC (2026-12-07).** Items 1 and 2 record a ruling whose premise was false: the
+> public hostname has no auth proxy, so the funnel was never closed and no invitee needs a proxy
+> account. Item 3's "defence in depth" is wrong: BETA-08 is load-bearing. Item 6's last bullet is
+> withdrawn. The removal route and the brakes (items 4 and 5) stand; their mentions of the proxy path
+> list are corrected in place. The APPROVE stands.
+
+1. **[Withdrawn by BETA-REC.] User ruling, 2026-12-05: the self-service sign-up funnel stays CLOSED.** BETA-07's Tier F and
    Tier A are not opened. Login, register, the password and verification flows, OAuth, `/api/admin/*`
    and every other route stay behind the auth proxy. The proxy bypasses exactly the BETA-06 item 9
    list, which now includes the removal route. Opening the funnel later needs a new ADR 0008
    amendment and a fresh `safety` review; BETA-07's conditions alone do not authorise it.
-2. **The invite path.** Inviting from the waitlist still issues an app invite bound to the entry's
+2. **The invite path. [Withdrawn by BETA-REC:** there is no proxy step. The admin uses the waitlist
+   Invite action and the invitee registers on the public site with the link (ADR 0008 Decision 22).
+   The operator steps below, creating a proxy account per invitee and removing it later, lapse.**]**
+   As ruled: inviting from the waitlist still issues an app invite bound to the entry's
    address. Invitees still pass the auth proxy to reach `/register`, so the operator creates an
    auth-proxy account for each invitee **before** sending the invite. The app neither creates nor
    manages proxy accounts. This resolves BETA-06 finding 10(a). Consequences: each invitee holds two
@@ -792,10 +826,12 @@ amendment (c). Pins: `services/app/tests/safety/test_beta_public_surface.py`. Ve
    `ADMIN_REQUIRE_MFA`, default true), A1 (forgot-password per-recipient cooldown), A2 (consistent
    password length bounds, including `LoginRequest.password`) and A3 (refuse to start with an `https`
    base URL and insecure cookies) are implemented as defence in depth, so the proxy is not the
-   only control on login, reset and admin access. BETA-08 landed on the branch the same day; its
+   only control on login, reset and admin access. [BETA-REC: there is no proxy in front of login,
+   reset or the admin API on the public hostname; these are the controls, and load-bearing.] BETA-08 landed on the branch the same day; its
    review is item 6.
-4. **Public-surface delta: `POST /api/waitlist/removal-requests`.** Unauthenticated, past the proxy,
-   classified in `PROXY_BYPASS_ROUTES` as an exact path, POST only (pinned: a GET would let a link or
+4. **Public-surface delta: `POST /api/waitlist/removal-requests`.** Unauthenticated and
+   internet-facing, classified in `LANDING_ROUTES` (renamed from `PROXY_BYPASS_ROUTES` by BETA-REC) as
+   an exact path, POST only (pinned: a GET would let a link or
    a crawler file requests).
    - **Response.** `202 {"status": "received"}` for flagged, no-change (unknown or already flagged)
      and honeypot alike; the response model's fields are pinned to `{"status"}`. Shape errors (`422`)
@@ -829,7 +865,8 @@ amendment (c). Pins: `services/app/tests/safety/test_beta_public_surface.py`. Ve
    (pinned as ceilings, plus the exact default). New residual: a flood that spends the shared bucket
    keeps real visitors off the waitlist for up to a day. Accepted: it loses no data, and the operator
    can raise the setting. The proxy-side /64 limit in BETA-06 item 9 becomes defence in depth rather
-   than a condition.
+   than a condition. [BETA-REC: an edge rate limit on the two waitlist POSTs is optional hardening,
+   BETA-REC item 5.]
 6. **BETA-08 reviewed: BETA-07 F1-F4 and A1-A3 resolved.** Reviewed at `0d9ccee`. The four strict
    xfails in `test_beta07_signup_funnel.py` XPASSed and are replaced by behavioural pins; every pin
    below was watched failing with its fix reverted.
@@ -864,8 +901,129 @@ amendment (c). Pins: `services/app/tests/safety/test_beta_public_surface.py`. Ve
      `test_floor2_metrics_labels.py` already covers it (allowed label, value a literal or the
      reviewed local `outcome`); a specific pin in `test_beta07_signup_funnel.py` also holds the
      closed set and that every outcome is in use. No address, user id or provider text.
-   - **Still closed, by ruling, not by these conditions.** BETA-07's code conditions C1 and C2 are
-     met, and F3 is fixed, but the funnel stays behind the proxy (item 1). `/api/auth/oauth/*` in
-     particular stays behind the proxy as defence in depth (ADR 0008 amendment (c)), and C3-C7 remain
-     the operator's conditions should the funnel ever be reopened for review. A fixed F3 does not open
-     OAuth by itself; leave the OAuth client ids unset while it is closed.
+   - ~~**Still closed, by ruling, not by these conditions.**~~ **Withdrawn by BETA-REC.** The funnel
+     and `/api/auth/oauth/*` were never behind a proxy on the public hostname. BETA-07's C1 and C2 are
+     met and F3 is fixed; C3-C7 are re-assessed in BETA-REC item 3. Leave the OAuth client ids unset
+     until a provider is enabled with its own review (BETA-REC item 3, C3).
+
+### 2026-12-07, BETA-REC (the real public exposure; BETA approvals re-assessed)
+
+Reviewed `task/BETA-REC-records-fix` @ `d7039dc` (ADR 0008 amendment (d), Decisions 19-24) against the
+deployment as the Orchestrator verified it on 2026-12-07 from the operator's reverse-proxy configuration
+and from live requests made from the internet. `safety` made no live requests and read no deployment
+secrets; the code facts below were checked at `389aedf`, the commit deployed to prod. Pins:
+`test_beta_public_surface.py` (reclassified) and `test_beta07_signup_funnel.py` (two new OAuth pins).
+Verdict: **APPROVE**, with condition N1 (item 6).
+
+1. **What is deployed.** The public hostname has **no auth proxy**, deliberately. A request goes from a
+   CDN edge to an edge reverse proxy, then to an internal reverse proxy, then to the app. The app owns
+   authentication, and registration is gated only in the app, by `REGISTRATION_MODE=invite`. Live, from
+   the internet: `/` answers 200 (the landing page); `GET /api/auth/config` answers 200 with invite mode
+   and no OAuth providers; `GET /api/admin/waitlist` answers 401 from the app. The client address
+   reaches the app as a single `X-Forwarded-For` value, set from the CDN's connecting-IP header. The
+   edge reverse proxy accepts traffic from the CDN only, so a client cannot forge that value. A second,
+   internal hostname sits behind an auth proxy and is restricted to admins; it is not the public path.
+2. **What that means.** The whole sign-in funnel was public before BETA: login, invite registration,
+   password reset, email verification and the OAuth routes. So was every user API route (Tier A),
+   answering 401 without a session. BETA-06, BETA-07 and BETA-06c were written on the premise that an
+   auth proxy stood in front of all of it. That premise was false, and the 2026-12-05 ruling built on
+   it ("the funnel stays closed behind the proxy; a proxy account per invitee") has no effect: there
+   was nothing to keep closed and no proxy to give invitees accounts on. Consequences:
+   - **BETA-08 is load-bearing.** F1 (login timing oracle), F2 (forgot-password waits on mail), F3
+     (OAuth sign-up ignores `REGISTRATION_MODE`), F4 (admin routes require MFA, `ADMIN_REQUIRE_MFA`
+     default true), A1 (per-recipient reset cooldown), A2 (login password ceiling) and A3 (refuse
+     `https` with insecure cookies) are the controls on the public funnel and the admin API, not defence
+     in depth. All seven are in `389aedf` (checked: the dummy-hash verify, the `BackgroundTasks` reset
+     mail, `reset_cooldown.claim`, `RegistrationClosedError` in `create_or_link_oauth`, and
+     `admin_require_mfa` in `require_role`). Removing or weakening any of them, `ADMIN_REQUIRE_MFA`
+     included, needs an ADR 0008 amendment and a `safety` review (Decision 21).
+   - **Invite-only registration is the only gate on account creation** (`register` redeems a bound
+     invite before it creates a user or sends mail; F3 closes the OAuth side door). Setting
+     `REGISTRATION_MODE=open` needs a new amendment and review (Decision 23).
+   - Between the funnel's opening (before BETA) and BETA-08's deploy, F1 and F2 let a stranger tell
+     registered addresses from unregistered ones by timing, F3 would have let OAuth create accounts
+     had a provider been configured (none was), and admin MFA was optional. That window is closed;
+     whether any admin account lacked MFA during it is for the operator to judge from the admin list.
+3. **BETA-07's conditions, re-assessed against the real exposure.**
+   - **C1 (F1): met, deployed.** Pinned by `test_beta08_f1_login_costs_one_password_verify_whatever_the_address`.
+   - **C2 (F2): met, deployed.** Pinned by `test_beta08_f2_forgot_password_sends_mail_after_the_response`.
+   - **C3 (OAuth stays closed, client ids unset): its premise does not hold, its intent does.** The
+     OAuth routes are public, as they always were. What holds instead, all in the app:
+     (i) no provider has a client id in prod (live `GET /api/auth/config`), so
+     `GET /api/auth/oauth/{provider}` answers 400 with no redirect and no state cookie, and no flow can
+     start (new pin `test_betarec_oauth_redirect_refuses_an_unconfigured_provider`);
+     (ii) the callback needs a state bound to this browser's cookie and to Redis, which only a started
+     flow mints, and code exchange fails without a client id;
+     (iii) F3: a new identity creates no user unless `REGISTRATION_MODE=open`, so even a configured
+     provider cannot create accounts in invite mode (`test_beta08_f3_…`);
+     (iv) the BETA-07 enumeration note on `oauth_account_exists` is closed: "sign-up refused" and
+     "link required" answer with the same redirect and cookies (new pin
+     `test_betarec_oauth_callback_refusals_are_indistinguishable`);
+     (v) `POST /api/auth/oauth/mfa` needs a signed pending-MFA cookie that only a provider leg mints,
+     and is throttled per address and per account.
+     New rule replacing C3: **enabling an OAuth provider in prod is a `safety` review**, not an env
+     change: callback URL restricted to the public origin, and a check that F3 still refuses in invite
+     mode on the deployed build.
+   - **C4 (`/api/admin/*` behind the proxy, admins enrolled in MFA): first half does not hold.**
+     `/api/admin/*` is public on the public hostname and answers 401 anonymous (live). The controls are
+     `require_role("admin")` on every admin power, all of which live under the one prefix
+     (`test_beta07_every_admin_power_lives_under_api_admin`), plus F4. F4 fails closed: an admin without
+     MFA is refused (403 `mfa_required`), not let through. It is only as strong as `ADMIN_REQUIRE_MFA`
+     staying true in the prod env, which `safety` cannot observe from outside: condition N1.
+   - **C5 (operator settings).** `REGISTRATION_MODE=invite`: verified live. `COOKIE_SECURE=true`:
+     enforced by A3 whenever `APP_BASE_URL` is `https` (startup refuses otherwise). `DEMO_ENABLED=false`,
+     `OPENAPI_ENABLED=false`, unused shared invite codes revoked, and the real-client-address log check:
+     not observed by `safety`; carried into N1 as verifications. The header source is settled (item 1);
+     what remains is that `FORWARDED_ALLOW_IPS` trusts every hop between the edge and the app and nothing
+     a client reaches directly, shown by two networks' requests logging two true addresses.
+   - **C6 (body cap, no query-string logging on token pages, decoded deny list).** The deny list and its
+     `%61dmin` test are withdrawn: there is no deny list, and `require_role` does not depend on how the
+     path was spelled. The body cap is optional hardening (item 5); A2 already bounds the password field.
+     Query strings on `/register`, `/reset-password` and `/verify-email` carry bearer tokens; the reverse
+     proxies should not log them, or keep those logs briefly (advisory, operator, unchanged).
+   - **C7 (open both tiers together): moot.** Both were open.
+   - **BETA-07 advisories:** F4, the reset cooldown, the login `max_length` and the `COOKIE_SECURE`
+     startup check are done (BETA-08). Still open and still advisory: the CSP `'unsafe-inline'` hash
+     (`frontend`/`devops`) and logout CSRF (nuisance only, accepted).
+   - **BETA-06 operator conditions:** the path lists of BETA-06 item 9 and the proxy-side /64 limit are
+     withdrawn (the app keys on the /64 itself, BETA-03b). The "unchanged elsewhere" and "watch" items
+     stand, in N1 and as they were.
+4. **Operator steps that no longer apply.** Opening proxy paths for the landing page (BETA-06 item 9);
+   keeping the funnel, `/api/auth/oauth/*` or `/api/admin/*` behind a proxy deny list and testing it
+   with an encoded path (BETA-07 item 3, C4, C6); creating an auth-proxy account for each invitee before
+   inviting, and removing it when the account is deleted or the invite revoked (BETA-06c item 2). The
+   invite path is the waitlist Invite action and the public `/register?invite=…` link (Decision 22).
+5. **Advisories (non-blocking).**
+   - **Body cap, operator.** The reverse proxy caps the request body on `POST /api/waitlist` and
+     `POST /api/waitlist/removal-requests` at a few KB (Decision 24). The app reads a body in full before
+     validation, so without a cap a 422 costs the app the whole body. If the request path passes the
+     SPA's nginx, its default 1 MB limit already applies to every `/api/` body.
+   - **Edge rate limit, operator.** A rate-limit rule at the CDN edge for those two POSTs, in front of
+     the app's own fail-closed limits (Decision 24).
+   - **BETA-REC-3, `backend`.** (a) `GET /api/auth/oauth/{provider}` writes an OAuth state key to Redis
+     (10-minute TTL) **before** it checks that the provider is configured, and has no rate limit, so an
+     anonymous caller can write keys at line rate even with OAuth off. Redis also backs the
+     fail-closed auth limiter, so memory pressure there becomes a login outage. Check configuration
+     first and add a per-address limit. (b) `POST /api/calendar/webhook` acts on any existing calendar
+     sync id with no channel token, so anyone who learns a sync id can trigger that user's pull; it
+     exposes nothing to the caller. Verify `X-Goog-Channel-Token` against a per-channel secret.
+     Neither touches a floor.
+   - **Probes and docs.** `/health/ready` reports database and Redis up or down; `/docs`,
+     `/redoc` and `/openapi.json` exist while `OPENAPI_ENABLED` is true. The SPA's nginx proxies only
+     `/api/`, so on that path they fall through to the SPA shell. If a reverse proxy routes them to the
+     app directly, they are public: check in N1.
+6. **Verdict on the BETA approvals.**
+   - BETA-06 (landing page and waitlist): **APPROVE stands.** Its floor findings never relied on the
+     proxy.
+   - BETA-06c (removal route and brakes): **APPROVE stands** for items 4-6; items 1-2 withdrawn.
+   - BETA-07 (the funnel as an internet boundary): the required conditions C1 and C2 are met and
+     deployed, F3 and F4 are deployed, and the proxy-dependent conditions are replaced by the app-side
+     controls in item 3. **APPROVE**, with one new condition:
+   - **N1 (operator, task BETA-REC-OPS; Orchestrator to schedule):** confirm, without printing any
+     secret, that in the prod env `ADMIN_REQUIRE_MFA` is unset or true and `DEMO_ENABLED` is false
+     (`demo_enabled` in the public `GET /api/auth/config` shows it), that `/docs`, `/redoc`,
+     `/openapi.json`, `/metrics` and `/health/ready` do not reach the app from the internet, that no
+     unused shared invite code is live, and that the access log shows the true client address for
+     requests from two different networks. **If `ADMIN_REQUIRE_MFA` is false in prod, this verdict is
+     VETO** until it is set back: the admin API would then sit on the internet behind a password alone.
+     The other N1 items are hardening checks whose failure is an advisory, not a veto.

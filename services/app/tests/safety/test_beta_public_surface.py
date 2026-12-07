@@ -1,18 +1,19 @@
-"""BETA-06: the public surface past the auth proxy, pinned (ADR 0008).
+"""BETA-06/BETA-REC: the app's unauthenticated surface, pinned (ADR 0008).
 
-Until BETA every request reached the app through the auth proxy. BETA-OPS opens
-exactly three API routes past it, ``GET /api/auth/config``,
-``POST /api/waitlist`` and ``POST /api/waitlist/removal-requests`` (BETA-03b),
-plus the SPA shell. Everything else stays behind the
-proxy. These pins hold the code side of that promise; the operator side is the
-path list in ``docs/security/threat-model.md`` § 5 (2026-12-05, BETA-06).
+BETA-06 was reviewed on the premise that every request reached the app through
+an auth proxy, which would let only the landing page past. BETA-REC (2026-12-07,
+ADR 0008 amendment (d)) found otherwise: the public hostname has no auth proxy,
+by design, and every route below has faced the internet since before BETA.
+Nothing here is "kept behind a proxy". Each unauthenticated route is classified
+by the in-app control that makes it safe to face the internet; the record is
+``docs/security/threat-model.md`` § 5 (BETA-06, BETA-06c and BETA-REC).
 
 * **The unauthenticated set is closed.** Every API route whose dependency tree
-  resolves no caller is classified here, as either opened past the proxy or
-  kept behind it. A new unauthenticated route fails this file until ``safety``
-  classifies it, whatever the unit guard's allowlist says.
-* **What the opened routes can return.** Their response models are pinned field
-  by field, so nothing new reaches the internet by a schema edit.
+  resolves no caller is classified here, with the control it relies on. A new
+  unauthenticated route fails this file until ``safety`` classifies it,
+  whatever the unit guard's allowlist says.
+* **What the landing routes can return.** Their response models are pinned
+  field by field, so nothing new reaches the internet by a schema edit.
 * **The waitlist brake.** Keyed on the transport peer that uvicorn's
   proxy-header layer resolved (never a header the app reads itself), per
   network (IPv6 /64), fails closed. The submit is no looser than
@@ -41,9 +42,9 @@ from tests._routes import api_routes
 from tests.safety._source import APP_ROOT, app_modules, dotted, parse, rel
 from tests.safety.test_floor1_tenant_isolation import _requires_user
 
-#: API routes BETA-OPS opens past the auth proxy. Each is unauthenticated by
-#: design and returns no row of any table.
-PROXY_BYPASS_ROUTES: dict[str, str] = {
+#: The landing page's API routes (ADR 0008). Each is unauthenticated by design
+#: and returns no row of any table; their response fields are pinned below.
+LANDING_ROUTES: dict[str, str] = {
     "GET /api/auth/config": (
         "the SPA needs it before anything renders: without it the client falls back to "
         "self-hosted and shows the app shell; returns instance flags only"
@@ -56,9 +57,10 @@ PROXY_BYPASS_ROUTES: dict[str, str] = {
 }
 
 #: BETA-07 "funnel" tier: the unauthenticated half of the sign-up and sign-in
-#: funnel. The user chose to open it (2026-12-05), but it is NOT opened until the
-#: BETA-07 conditions in docs/security/threat-model.md § 5 hold. Pinned here so the
-#: tier cannot grow silently; test_beta07_signup_funnel.py pins what each relies on.
+#: funnel. It faces the internet (it did before BETA; BETA-REC), gated in the app
+#: by invite-only registration and BETA-08's F1-F4/A1-A3, which are load-bearing.
+#: Pinned here so the tier cannot grow silently; test_beta07_signup_funnel.py pins
+#: what each route relies on.
 FUNNEL_ROUTES: dict[str, str] = {
     "POST /api/auth/login": "password sign-in; per-address limit and per-account throttle",
     "POST /api/auth/register": "invite-only registration; the invite is redeemed first",
@@ -69,27 +71,37 @@ FUNNEL_ROUTES: dict[str, str] = {
     "POST /api/auth/verify-email": "authenticates by the emailed single-use token",
 }
 
-#: Unauthenticated routes that stay behind the proxy at BETA. Opening any of them
-#: to the internet is a separate decision and a separate safety review.
-BEHIND_PROXY_UNAUTHENTICATED: dict[str, str] = {
-    "GET /health": "probe; nothing outside needs it",
-    "GET /health/live": "probe",
-    "GET /health/ready": "probe; reports DB and Redis up or down",
+#: Every other unauthenticated route, with the in-app control it relies on. None
+#: is behind a proxy on the public hostname (BETA-REC); each value names what
+#: makes it safe there. Changing a route's control is a safety review.
+OTHER_UNAUTHENTICATED: dict[str, str] = {
+    "GET /health": "constant {'status': 'ok'}; the SPA path does not proxy it",
+    "GET /health/live": "constant {'status': 'ok'}",
+    "GET /health/ready": "DB and Redis up or down, nothing more; the SPA path does not proxy it",
     "GET /api/auth/oauth/{provider}": (
-        "OAuth creates accounts whatever REGISTRATION_MODE says (BETA-07 finding); closed "
-        "until that is fixed"
+        "400 with no redirect and no state cookie while the provider has no client id "
+        "(pinned, BETA-REC); unconfigured in prod"
     ),
-    "GET /api/auth/oauth/{provider}/callback": "the login funnel stays behind the proxy",
-    "POST /api/auth/oauth/mfa": "the login funnel stays behind the proxy at BETA",
-    "GET /api/auth/demo-login": "mints a session; never public",
-    "POST /api/billing/webhook": "third-party webhook; its own exposure, not BETA's",
-    "POST /api/calendar/webhook": "third-party webhook; its own exposure, not BETA's",
-    "POST /api/notifications/telegram/webhook": "third-party webhook; not BETA's",
-    "GET /api/notifications/push/vapid-key": "public key, but only the app needs it",
+    "GET /api/auth/oauth/{provider}/callback": (
+        "state bound to the browser cookie and to Redis; F3 refuses a new identity unless "
+        "REGISTRATION_MODE=open; refusals indistinguishable (pinned, BETA-REC)"
+    ),
+    "POST /api/auth/oauth/mfa": (
+        "needs the signed mfa_pending cookie a provider leg minted; per-address and "
+        "per-account throttled"
+    ),
+    "GET /api/auth/demo-login": "404 unless DEMO_ENABLED (default false; unit test_demo_login)",
+    "POST /api/billing/webhook": "Stripe signature, event-id dedupe (B7)",
+    "POST /api/calendar/webhook": (
+        "acts only on an existing calendar sync id (uuid7) and only re-pulls that sync; "
+        "no channel token checked (advisory, BETA-REC)"
+    ),
+    "POST /api/notifications/telegram/webhook": "secret header, compare_digest (SEC-015, B10)",
+    "GET /api/notifications/push/vapid-key": "a public key by definition",
 }
 
-#: Fields each opened route may return. A new field reaches the internet.
-BYPASS_RESPONSE_FIELDS: dict[str, frozenset[str]] = {
+#: Fields each landing route may return. A new field reaches the internet.
+LANDING_RESPONSE_FIELDS: dict[str, frozenset[str]] = {
     "GET /api/auth/config": frozenset(
         {
             "self_hosted",
@@ -168,34 +180,36 @@ def _names(node: ast.AST) -> set[str]:
 # ── the unauthenticated set ───────────────────────────────────────────────
 
 
-def test_beta_every_unauthenticated_route_is_classified_for_the_proxy():
+def test_beta_every_unauthenticated_route_is_classified():
     found = set(_unauthenticated())
-    known = set(PROXY_BYPASS_ROUTES) | set(FUNNEL_ROUTES) | set(BEHIND_PROXY_UNAUTHENTICATED)
+    known = set(LANDING_ROUTES) | set(FUNNEL_ROUTES) | set(OTHER_UNAUTHENTICATED)
     new = sorted(found - known)
     assert not new, (
-        "Unauthenticated route(s) nobody has classified against the auth proxy:\n  "
+        "Unauthenticated route(s) nobody has classified:\n  "
         + "\n  ".join(new)
-        + "\nAt BETA the app faces the internet for the first time. Add auth, or classify "
-        "the route in tests/safety/test_beta_public_surface.py (safety review)."
+        + "\nThe public hostname has no auth proxy (BETA-REC): an unauthenticated route "
+        "faces the internet. Add auth, or classify the route and its in-app control in "
+        "tests/safety/test_beta_public_surface.py (safety review)."
     )
     stale = sorted(known - found)
     assert not stale, f"classified routes no longer unauthenticated, unlist them: {stale}"
 
 
-def test_beta_the_proxy_bypass_is_exactly_three_routes():
-    assert set(PROXY_BYPASS_ROUTES) == {
+def test_beta_the_landing_surface_is_exactly_three_routes():
+    assert set(LANDING_ROUTES) == {
         "GET /api/auth/config",
         "POST /api/waitlist",
         "POST /api/waitlist/removal-requests",
     }
-    tiers = (PROXY_BYPASS_ROUTES, FUNNEL_ROUTES, BEHIND_PROXY_UNAUTHENTICATED)
+    tiers = (LANDING_ROUTES, FUNNEL_ROUTES, OTHER_UNAUTHENTICATED)
     for i, a in enumerate(tiers):
         for b in tiers[i + 1 :]:
             assert not set(a) & set(b), set(a) & set(b)
 
 
 def test_beta07_the_funnel_tier_is_exactly_the_reviewed_routes():
-    """Growing the funnel needs a safety review (BETA-07); OAuth and demo stay out."""
+    """Growing the funnel needs a safety review (BETA-07). OAuth and demo are not funnel
+    routes: each has its own control in ``OTHER_UNAUTHENTICATED``."""
     assert set(FUNNEL_ROUTES) == {
         "POST /api/auth/login",
         "POST /api/auth/register",
@@ -208,13 +222,13 @@ def test_beta07_the_funnel_tier_is_exactly_the_reviewed_routes():
     assert not any("oauth" in key or "demo" in key for key in FUNNEL_ROUTES)
 
 
-@pytest.mark.parametrize("key", sorted(BYPASS_RESPONSE_FIELDS))
-def test_beta_bypass_routes_return_only_their_pinned_fields(key):
+@pytest.mark.parametrize("key", sorted(LANDING_RESPONSE_FIELDS))
+def test_beta_landing_routes_return_only_their_pinned_fields(key):
     route = _unauthenticated().get(key)
     assert route is not None, f"{key} must stay unauthenticated (the landing page needs it)"
     model = route.response_model
     assert model is not None, f"{key}: an untyped response could return anything"
-    assert frozenset(model.model_fields) == BYPASS_RESPONSE_FIELDS[key], (
+    assert frozenset(model.model_fields) == LANDING_RESPONSE_FIELDS[key], (
         f"{key}: the fields reaching the internet changed; safety reviews the new set"
     )
 

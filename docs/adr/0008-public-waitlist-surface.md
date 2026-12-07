@@ -1,6 +1,6 @@
 # ADR 0008 — A public, unauthenticated waitlist surface: landing page and `POST /api/waitlist`
 
-**Status** Accepted (2026-12-05, by the user; see § Amendment 2026-12-05, (b) and (c)) · **Date** 2026-12-05 · **Kit version** 1.10.3
+**Status** Accepted (2026-12-05, by the user; see § Amendment 2026-12-05, (b) and (c)); amended 2026-12-07 by (d), which supersedes (c) in part · **Date** 2026-12-05 · **Kit version** 1.10.3
 
 **Decisions implemented:** `docs/strategy.md` §11, "BETA — Public landing page and open-beta
 waitlist", decisions by the user on 2026-12-05: the landing page and the waitlist endpoint are
@@ -162,7 +162,11 @@ The contracts stay `api.waitlist v1` and `models.waitlist-entries v1`, amended a
 None of this is on `main` yet, so the version is not bumped (the precedent above), and
 `removal_requested_at` is added to revision `e5a7c9b1d3f4` in place.
 
-## Amendment 2026-12-05 (c)
+## Amendment 2026-12-05 (c) — superseded in part by (d)
+
+> Superseded in part by § Amendment 2026-12-07 (d): Decisions 15 and 16, the proxy-account cost in
+> Decision 18, and the "defence in depth" framing of Decision 17 rest on a false premise about the
+> deployment and no longer hold. The text below is kept as it was ruled.
 
 After `safety`'s BETA-07 review of the sign-up funnel (`docs/security/threat-model.md` § 5,
 "2026-12-05, BETA-07"), the user ruled on 2026-12-05 on the question Decision 14 left open:
@@ -187,5 +191,49 @@ After `safety`'s BETA-07 review of the sign-up funnel (`docs/security/threat-mod
     funnel past the proxy later needs a new amendment to this ADR and a fresh `safety` review; it is
     not authorised by BETA-07's conditions alone.
 
+The contracts stay `api.waitlist v1` and `models.waitlist-entries v1`; this amendment changes no
+route, field or status code.
+
+## Amendment 2026-12-07 (d)
+
+On 2026-12-07 the orchestrator checked the operator's reverse-proxy configuration and made live
+requests from the internet. The deployment does not match the premise of amendment (c). This
+amendment records what is actually deployed and supersedes (c) where they conflict.
+
+19. **What is deployed.** The public hostname has no auth proxy in front of the app, and this is
+    deliberate. Traffic goes from the CDN edge to the edge reverse proxy, then to the internal
+    reverse proxy, then to the app. The app owns authentication, and registration is gated in the
+    app by `REGISTRATION_MODE=invite`. The internal hostname is behind the auth proxy and is
+    restricted to admins. From the internet, `/` answers `200` (the landing page),
+    `GET /api/auth/config` answers `200` with `registration_mode: "invite"` and no OAuth providers,
+    and `GET /api/admin/waitlist` answers `401` from the app's own authentication. The client
+    address reaches the app as a single `X-Forwarded-For` value, set from the CDN's connecting-IP
+    header. The edge reverse proxy accepts only CDN traffic, so a client cannot spoof that header,
+    and the per-IP limits of Decisions 3 and 12 key on the real client.
+20. **Supersedes Decision 15.** The sign-up funnel did not stay behind the auth proxy; the whole app
+    was already public before BETA, including login, invite registration, password reset and the
+    OAuth endpoints. The funnel is internet-facing and gated only in the app by invite-mode
+    registration. That is exactly the exposure `safety` reviewed in BETA-07 (Tier F and Tier A).
+    The Context section's statement that every request reached the app through the auth proxy, and
+    Decision 1's and the Consequences' "everything else stays behind the proxy", describe the
+    internal hostname only, not the public one.
+21. **Supersedes Decision 17's framing.** BETA-08's fixes, F1-F4 and A1-A3, are deployed. They were
+    BETA-07's conditions for this exact exposure, so they are load-bearing controls, not defence in
+    depth. Removing or weakening any of them, `ADMIN_REQUIRE_MFA` included, needs a new amendment
+    and a `safety` review.
+22. **Supersedes Decision 16 and the proxy-account cost in Decision 18.** There is no proxy step in
+    the invite path. The admin uses the waitlist Invite action
+    (`POST /api/admin/waitlist/{entry_id}/invite`, unchanged from Decision 6), and the invitee
+    registers on the public site with the invite link. The operator creates no auth-proxy account
+    per invitee.
+23. **Opening registration.** Setting `REGISTRATION_MODE=open` removes the only gate on the funnel.
+    It requires a new amendment to this ADR and a fresh `safety` review; it is not authorised by
+    BETA-07's conditions or by this amendment.
+24. **Optional operator hardening.** Not required by this ADR, and outside the codebase: the
+    reverse proxy can cap the request body on `POST /api/waitlist` and
+    `POST /api/waitlist/removal-requests` at a small size, and the CDN edge can carry a rate-limit
+    rule for those two POSTs in front of the app's own limits.
+
+Decision 18's other points stand: invitations are manual and low-volume during the closed beta.
 The contracts stay `api.waitlist v1` and `models.waitlist-entries v1`; this amendment changes no
 route, field or status code.
