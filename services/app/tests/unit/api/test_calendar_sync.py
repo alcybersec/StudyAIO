@@ -201,12 +201,12 @@ class TestWebhookEndpoint:
 
     @pytest.mark.asyncio
     async def test_webhook_rejection_is_counted(self, cal_client):
-        from app.core.auth_metrics import AUTH_HARDENING_TOTAL
+        from app.core.auth_metrics import GCAL_WEBHOOK_REJECTED_TOTAL
 
-        before = AUTH_HARDENING_TOTAL.labels(outcome="gcal_webhook_bad_token")._value.get()
+        before = GCAL_WEBHOOK_REJECTED_TOTAL._value.get()
         with patch(self._PATCH, new_callable=AsyncMock):
             await cal_client.post("/api/calendar/webhook", headers=self._headers("nope"))
-        after = AUTH_HARDENING_TOTAL.labels(outcome="gcal_webhook_bad_token")._value.get()
+        after = GCAL_WEBHOOK_REJECTED_TOTAL._value.get()
         assert after == before + 1
 
     @pytest.mark.asyncio
