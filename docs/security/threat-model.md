@@ -1000,14 +1000,29 @@ Verdict: **APPROVE**, with condition N1 (item 6).
      SPA's nginx, its default 1 MB limit already applies to every `/api/` body.
    - **Edge rate limit, operator.** A rate-limit rule at the CDN edge for those two POSTs, in front of
      the app's own fail-closed limits (Decision 24).
-   - **BETA-REC-3, `backend`.** (a) `GET /api/auth/oauth/{provider}` writes an OAuth state key to Redis
-     (10-minute TTL) **before** it checks that the provider is configured, and has no rate limit, so an
-     anonymous caller can write keys at line rate even with OAuth off. Redis also backs the
-     fail-closed auth limiter, so memory pressure there becomes a login outage. Check configuration
-     first and add a per-address limit. (b) `POST /api/calendar/webhook` acts on any existing calendar
-     sync id with no channel token, so anyone who learns a sync id can trigger that user's pull; it
-     exposes nothing to the caller. Verify `X-Goog-Channel-Token` against a per-channel secret.
-     Neither touches a floor.
+   - **BETA-REC-3, `backend` — closed (MR !67, `3c8a73f`, `safety` APPROVE 2026-12-07).** (a)
+     `GET /api/auth/oauth/{provider}` (`oauth_redirect`) used to write an OAuth state key to Redis
+     before checking that the provider was configured, with no rate limit, so an anonymous caller could
+     write keys at line rate with OAuth off; Redis also backs the fail-closed auth limiter. It now builds
+     the authorize URL (which checks configuration) before `store_oauth_state`, so an unconfigured or
+     unknown provider answers 400 and writes nothing, and it is limited to `10/minute` per client
+     address. (b) `POST /api/calendar/webhook` used to act on any existing sync id with no channel
+     token. It now checks `X-Goog-Channel-Token` with `gcal_service.verify_channel_token` (constant
+     time, against `channel_token_for(sync_id)`: HMAC-SHA256 over the sync id, keyed by a subkey of the
+     server secret under a domain-separation label) **before** any lookup, so a missing, wrong or
+     foreign-channel token answers 401 whether or not the sync exists, and no pull runs. Rejections
+     count in `studyaio_gcal_webhook_rejected_total` (unlabelled) and log the reason, never the token.
+     Pinned by `tests/integration/test_calendar_sync.py` (missing / wrong / foreign token → 401, no
+     pull). Verified on prod after deploy: an unknown provider → 400; a channel id with no token → 401.
+     Neither touches a floor. Residual advisories:
+     - The webhook has no rate limit. A flood of bad tokens costs one HMAC, one counter increment and
+       one log line each (log volume only; no lookup, no pull).
+     - No route-specific pin proves the OAuth redirect's limit fails closed when Redis is down; it
+       relies on the shared limiter's behaviour.
+     - Nothing registers a Google watch channel today. Any future watch registration must pass
+       `channel_token_for(sync_id)` as the channel `token`, and every channel must be re-registered
+       after a JWT secret rotation, since the token derives from that secret and old channels would
+       then be refused with 401.
    - **Probes and docs.** `/health/ready` reports database and Redis up or down; `/docs`,
      `/redoc` and `/openapi.json` exist while `OPENAPI_ENABLED` is true. The SPA's nginx proxies only
      `/api/`, so on that path they fall through to the SPA shell. If a reverse proxy routes them to the

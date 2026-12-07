@@ -1523,6 +1523,40 @@ generated content: it is what a visitor typed before having an account. `Waitlis
 account-deletion path is in any case the floor's one explicit exception. `safety` confirms both
 in BETA-06.
 
+### api.oauth-redirect-and-calendar-webhook v1
+
+Two unauthenticated routes and what they promise (BETA-REC-3, merged at `3c8a73f`). Provider:
+`backend` — `app/api/auth.py::oauth_redirect`, `app/api/calendar_sync.py::webhook`,
+`app/services/gcal_service.py` (`channel_token_for`, `verify_channel_token`). Consumers: any
+future watch registration, `qa`, `safety`. Recorded after implementation.
+
+**`GET /api/auth/oauth/{provider}`.**
+
+1. **Config before state.** Unknown provider: `400`. Then the authorize URL is built, which
+   checks the provider is configured (`400` if not), and only then is the state stored in Redis
+   and mirrored into the state cookie. A refused request writes nothing.
+2. **Limit.** `10/minute` per client address (`429`). The route is under `/api/auth/`, so it
+   fails closed with `503` when the limiter store is unavailable (`app/core/rate_limit.py`).
+
+**`POST /api/calendar/webhook`.**
+
+1. **Channel token.** `X-Goog-Channel-Id` missing: `400`. Otherwise `X-Goog-Channel-Token` must
+   equal `channel_token_for(channel_id)`, compared in constant time, before any lookup. Missing or
+   wrong: `401`, no read of `calendar_syncs`, no pull, the same answer whether or not the sync
+   exists; counted and logged `gcal_webhook_rejected` with `reason` only. Valid: `200` and
+   `handle_gcal_webhook` (pull for that sync; the "Unreadable calendar token" rules in
+   `models.secrets-at-rest` apply).
+2. **Token.** Stateless: HMAC-SHA256 of the sync id, keyed with HMAC(JWT secret, `gcal-channel-v1`).
+   Nothing is stored. Rotating the JWT secret invalidates every channel token.
+3. **Watch registration (none exists today, so every call is rejected).** Any code that registers
+   a Google watch channel MUST use the sync id as the channel `id` and pass
+   `channel_token_for(sync_id)` as the channel `token`, and MUST re-register every channel after
+   a JWT-secret rotation. Changing the label or the key derivation is a v2 of this contract.
+
+Pinned by `tests/unit/api/test_auth_oauth.py` (`test_redirect_*`),
+`tests/unit/api/test_calendar_sync.py` (`test_webhook_*`, `test_token_*`) and
+`tests/integration/test_calendar_sync.py`.
+
 ## Change log
 
 The `Contract` column holds the name from that contract's `###` heading in Current.
@@ -1567,3 +1601,4 @@ The `Contract` column holds the name from that contract's `###` heading in Curre
 | 2026-12-05 | api.waitlist | v1 | Amended before release (`task/BETA-landing-waitlist`, not on `main`, so no bump), with the user's decisions after `safety`'s BETA-06 review: public `POST /api/waitlist/removal-requests` (constant 202, flag-only `UPDATE`, `3/minute;10/hour`); global ceiling `200/hour;2000/day` on the submit, keyed `"waitlist:global"`; per-network key `waitlist_client_key` (IPv4 address, IPv6 /64) on both public routes; `removal_requested` filter and field on the admin list; `request_removal` and `WAITLIST_REMOVAL_OUTCOMES`; `studyaio_waitlist_removal_requests_total`; privacy wording facts. Contract test extended, red. | BETA-01b |
 | 2026-12-05 | models.waitlist-entries | v1 | Amended before release: `removal_requested_at` (nullable, indexed), added to revision `e5a7c9b1d3f4` in place. Contract test extended, red. | BETA-01b |
 | 2026-12-05 | core.login-throttle-metrics | v1 | `action="limit"` covers every fail-closed limiter path, now `/api/auth/` and `/api/waitlist`. The code already counts any `FAIL_CLOSED_PREFIXES` path; no interface change. | BETA-01 |
+| 2026-12-07 | api.oauth-redirect-and-calendar-webhook | v1 | New contract, recorded after implementation (MR !67): OAuth redirect checks provider config before storing state, 10/minute per address, fails closed; calendar webhook requires `X-Goog-Channel-Token` = `channel_token_for(sync_id)` (401 otherwise, no side effect); any future watch registration passes that token and re-registers after a JWT-secret rotation. | BETA-REC-3 |
