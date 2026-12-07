@@ -143,6 +143,39 @@ class TestOAuthRedirect:
         assert response.status_code == 400
 
     @pytest.mark.asyncio
+    async def test_redirect_unconfigured_provider_writes_no_state(self, async_client):
+        """An unconfigured provider must not touch Redis at all."""
+        mock_store = AsyncMock()
+        with (
+            patch("app.api.auth.store_oauth_state", mock_store),
+            patch("app.config.settings.google_client_id", ""),
+        ):
+            response = await async_client.get("/api/auth/oauth/google", follow_redirects=False)
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Google OAuth not configured"
+        mock_store.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_redirect_is_rate_limited_per_address(self, async_client):
+        from app.core.rate_limit import limiter
+
+        limiter.reset()
+        with (
+            patch("app.api.auth.store_oauth_state", new_callable=AsyncMock),
+            patch(
+                "app.api.auth.build_authorize_url",
+                return_value="https://github.com/login/oauth/authorize?test=1",
+            ),
+        ):
+            codes = [
+                (await async_client.get("/api/auth/oauth/github", follow_redirects=False)).status_code
+                for _ in range(11)
+            ]
+        limiter.reset()
+        assert codes[:10] == [302] * 10
+        assert codes[10] == 429
+
+    @pytest.mark.asyncio
     async def test_redirect_stores_state_in_redis(self, async_client):
         mock_store = AsyncMock()
         with (

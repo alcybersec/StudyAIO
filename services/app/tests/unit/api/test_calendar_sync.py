@@ -139,21 +139,25 @@ class TestSyncEndpoint:
 
 
 class TestWebhookEndpoint:
-    """Tests for POST /api/calendar/webhook."""
+    """Tests for POST /api/calendar/webhook (stateless channel token)."""
+
+    _PATCH = "app.api.calendar_sync.gcal_service.handle_gcal_webhook"
+
+    @staticmethod
+    def _headers(token: str | None, channel: str = "sync-001") -> dict[str, str]:
+        headers = {"x-goog-channel-id": channel, "x-goog-resource-id": "resource-123"}
+        if token is not None:
+            headers["x-goog-channel-token"] = token
+        return headers
 
     @pytest.mark.asyncio
-    async def test_webhook_endpoint(self, cal_client):
-        """Webhook endpoint processes Google push notifications."""
-        with patch(
-            "app.api.calendar_sync.gcal_service.handle_gcal_webhook",
-            new_callable=AsyncMock,
-        ) as mock_webhook:
+    async def test_webhook_with_valid_token_is_handled(self, cal_client):
+        from app.services.gcal_service import channel_token_for
+
+        with patch(self._PATCH, new_callable=AsyncMock) as mock_webhook:
             response = await cal_client.post(
                 "/api/calendar/webhook",
-                headers={
-                    "x-goog-channel-id": "sync-001",
-                    "x-goog-resource-id": "resource-123",
-                },
+                headers=self._headers(channel_token_for("sync-001")),
             )
 
         assert response.status_code == 200
@@ -162,3 +166,70 @@ class TestWebhookEndpoint:
             "sync-001",
             "resource-123",
         )
+
+    @pytest.mark.asyncio
+    async def test_webhook_without_token_has_no_side_effect(self, cal_client):
+        with patch(self._PATCH, new_callable=AsyncMock) as mock_webhook:
+            response = await cal_client.post("/api/calendar/webhook", headers=self._headers(None))
+
+        assert response.status_code == 401
+        mock_webhook.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_webhook_with_wrong_token_has_no_side_effect(self, cal_client):
+        with patch(self._PATCH, new_callable=AsyncMock) as mock_webhook:
+            response = await cal_client.post(
+                "/api/calendar/webhook", headers=self._headers("not-the-token")
+            )
+
+        assert response.status_code == 401
+        mock_webhook.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_webhook_token_for_another_sync_is_rejected(self, cal_client):
+        """A token is bound to its sync id; another channel's token does not transfer."""
+        from app.services.gcal_service import channel_token_for
+
+        with patch(self._PATCH, new_callable=AsyncMock) as mock_webhook:
+            response = await cal_client.post(
+                "/api/calendar/webhook",
+                headers=self._headers(channel_token_for("sync-002"), channel="sync-001"),
+            )
+
+        assert response.status_code == 401
+        mock_webhook.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_webhook_rejection_is_counted(self, cal_client):
+        from app.core.auth_metrics import GCAL_WEBHOOK_REJECTED_TOTAL
+
+        before = GCAL_WEBHOOK_REJECTED_TOTAL.labels(reason="bad_token")._value.get()
+        with patch(self._PATCH, new_callable=AsyncMock):
+            await cal_client.post("/api/calendar/webhook", headers=self._headers("nope"))
+        after = GCAL_WEBHOOK_REJECTED_TOTAL.labels(reason="bad_token")._value.get()
+        assert after == before + 1
+
+    @pytest.mark.asyncio
+    async def test_webhook_missing_channel_id_is_400(self, cal_client):
+        with patch(self._PATCH, new_callable=AsyncMock) as mock_webhook:
+            response = await cal_client.post("/api/calendar/webhook")
+        assert response.status_code == 400
+        mock_webhook.assert_not_awaited()
+
+
+class TestChannelToken:
+    def test_token_is_deterministic_and_per_sync(self):
+        from app.services.gcal_service import channel_token_for
+
+        assert channel_token_for("a") == channel_token_for("a")
+        assert channel_token_for("a") != channel_token_for("b")
+
+    def test_token_depends_on_the_server_secret(self):
+        from pydantic import SecretStr
+
+        from app.config import settings
+        from app.services.gcal_service import channel_token_for
+
+        before = channel_token_for("a")
+        with patch.object(settings, "jwt_secret_key", SecretStr("another-secret-value-xyz")):
+            assert channel_token_for("a") != before
