@@ -42,7 +42,7 @@ describe('ProtectedRoute and the public landing page', () => {
       await screen.findByRole('heading', { level: 1, name: /Turn lecture files/ }),
     ).toBeInTheDocument()
     expect(screen.getByText('Closed beta')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Join the open-beta waitlist' })).toBeInTheDocument()
+    expect(screen.getByRole('form', { name: 'Join the waitlist (quick)' })).toBeInTheDocument()
     expect(screen.queryByText('Dashboard')).toBeNull()
   })
 

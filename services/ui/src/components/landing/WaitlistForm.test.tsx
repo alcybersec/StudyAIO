@@ -19,11 +19,11 @@ function reply(status: number, body: unknown) {
   )
 }
 
-function renderForm() {
+function renderForm(variant?: 'hero' | 'full') {
   const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
   return render(
     <QueryClientProvider client={client}>
-      <WaitlistForm />
+      <WaitlistForm variant={variant} />
     </QueryClientProvider>,
   )
 }
@@ -39,7 +39,60 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
+describe('WaitlistForm hero variant', () => {
+  it('has its own accessible name, only an email field and a honeypot', () => {
+    renderForm('hero')
+    expect(screen.getByRole('form', { name: 'Join the waitlist (quick)' })).toBeInTheDocument()
+    expect(screen.queryByRole('form', { name: 'Open-beta waitlist' })).toBeNull()
+    expect(screen.queryByLabelText(/^Name/)).toBeNull()
+    expect(screen.queryByText('Add details (optional)')).toBeNull()
+    const hp = document.querySelector<HTMLInputElement>('input[name="website"]')!
+    expect(hp.tabIndex).toBe(-1)
+    expect(hp.closest('[aria-hidden="true"]')).not.toBeNull()
+  })
+
+  it('posts the email only (optional fields null) and shows the success state', async () => {
+    reply(202, { status: 'received' })
+    const user = userEvent.setup()
+    renderForm('hero')
+    await fillAndSubmit(user)
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent("You're on the list")
+    expect(status).toHaveTextContent("We'll email you when the open beta starts.")
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      email: 'sam@example.com',
+      name: null,
+      institution: null,
+      field_of_study: null,
+      website: '',
+    })
+  })
+
+  it('shows the 429 message and keeps the form', async () => {
+    reply(429, { error: 'Rate limit exceeded: 5 per 1 minute' })
+    const user = userEvent.setup()
+    renderForm('hero')
+    await fillAndSubmit(user)
+    expect(await screen.findByRole('alert')).toHaveTextContent(/lot of requests/i)
+  })
+})
+
 describe('WaitlistForm', () => {
+  it('keeps the optional fields behind a closed disclosure, and sends them in one request', async () => {
+    reply(202, { status: 'received' })
+    const user = userEvent.setup()
+    renderForm()
+    const details = document.querySelector('details')!
+    expect(details).not.toHaveAttribute('open')
+    await user.click(screen.getByText('Add details (optional)'))
+    expect(details).toHaveAttribute('open')
+    await user.type(screen.getByLabelText(/^Institution/), 'State U')
+    await fillAndSubmit(user)
+    await screen.findByRole('status')
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).institution).toBe('State U')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('renders the honeypot hidden, unreachable and empty', () => {
     renderForm()
     const hp = document.querySelector<HTMLInputElement>('input[name="website"]')!
@@ -54,6 +107,7 @@ describe('WaitlistForm', () => {
     reply(202, { status: 'received' })
     const user = userEvent.setup()
     renderForm()
+    await user.click(screen.getByText('Add details (optional)'))
     await user.type(screen.getByLabelText(/^Name/), '  Sam ')
     await fillAndSubmit(user, 'sam@example.com')
 

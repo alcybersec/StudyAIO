@@ -1,7 +1,7 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { LandingPage } from './LandingPage'
 
 const auth = vi.hoisted(() => ({ value: {} as Record<string, unknown> }))
@@ -19,6 +19,52 @@ function renderLanding(mode: 'open' | 'invite' | 'closed') {
     </QueryClientProvider>,
   )
 }
+
+describe('LandingPage polish', () => {
+  beforeEach(() => {
+    window.HTMLElement.prototype.scrollIntoView = vi.fn()
+    window.matchMedia = vi.fn().mockReturnValue({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }) as unknown as typeof window.matchMedia
+  })
+
+  it('has a quick hero form and the full form with distinct names', () => {
+    renderLanding('invite')
+    expect(screen.getByRole('form', { name: 'Join the waitlist (quick)' })).toBeInTheDocument()
+    expect(screen.getByRole('form', { name: 'Open-beta waitlist' })).toBeInTheDocument()
+    expect(document.querySelectorAll('input[name="website"]').length).toBeGreaterThanOrEqual(3)
+  })
+
+  it('marks the product preview decorative', () => {
+    renderLanding('invite')
+    const preview = screen.getByText('Operating Systems — Week 3: Scheduling').closest('[aria-hidden="true"]')
+    expect(preview).not.toBeNull()
+  })
+
+  it('renders the FAQ as disclosures, with beta questions only while closed', () => {
+    const { unmount } = renderLanding('invite')
+    const faq = screen.getByRole('region', { name: 'Questions' })
+    expect(faq.querySelectorAll('details')).toHaveLength(5)
+    expect(within(faq).getByText('What files work?')).toBeInTheDocument()
+    unmount()
+    renderLanding('open')
+    expect(
+      screen.getByRole('region', { name: 'Questions' }).querySelectorAll('details'),
+    ).toHaveLength(2)
+  })
+
+  it('folds the removal form away until the footer link opens it', () => {
+    renderLanding('invite')
+    const details = document.querySelector<HTMLDetailsElement>('details#remove')!
+    expect(details.open).toBe(false)
+    const footer = screen.getByRole('contentinfo')
+    fireEvent.click(within(footer).getByRole('link', { name: 'Remove me from the waitlist' }))
+    expect(details.open).toBe(true)
+    expect(screen.getByRole('form', { name: 'Remove me from the waitlist' })).toBeInTheDocument()
+  })
+})
 
 describe('LandingPage', () => {
   it('has one h1, the landmarks, the waitlist form and a title', () => {
