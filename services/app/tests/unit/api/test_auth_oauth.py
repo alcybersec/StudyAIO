@@ -168,7 +168,9 @@ class TestOAuthRedirect:
             ),
         ):
             codes = [
-                (await async_client.get("/api/auth/oauth/github", follow_redirects=False)).status_code
+                (
+                    await async_client.get("/api/auth/oauth/github", follow_redirects=False)
+                ).status_code
                 for _ in range(11)
             ]
         limiter.reset()

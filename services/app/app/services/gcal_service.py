@@ -1,6 +1,7 @@
 """Google Calendar bidirectional sync service."""
 
 import hashlib
+import hmac
 from datetime import UTC, datetime
 
 import structlog
@@ -567,6 +568,38 @@ async def sync_calendar(
             logger.warning("gcal_sync_pull_failed", sync_id=sync_id, exc_info=True)
 
     return {"pushed": pushed, "pulled": pulled}
+
+
+_CHANNEL_KEY_LABEL = b"gcal-channel-v1"
+
+
+def channel_token_for(sync_id: str) -> str:
+    """Return the push-channel token for a calendar sync.
+
+    Stateless: HMAC-SHA256 over the sync id, keyed with a subkey derived from
+    the server secret under a domain-separation label. Any watch registration
+    must pass this as the channel's ``token``; Google echoes it back in
+    ``X-Goog-Channel-Token`` and the webhook checks it.
+
+    Args:
+        sync_id: The calendar sync id, which is also the channel id.
+
+    Returns:
+        A hex token, stable for a given secret and sync id.
+    """
+    key = hmac.new(
+        settings.jwt_secret_key.get_secret_value().encode(),
+        _CHANNEL_KEY_LABEL,
+        hashlib.sha256,
+    ).digest()
+    return hmac.new(key, sync_id.encode(), hashlib.sha256).hexdigest()
+
+
+def verify_channel_token(sync_id: str, token: str | None) -> bool:
+    """Constant-time check of a presented channel token for ``sync_id``."""
+    if not token:
+        return False
+    return hmac.compare_digest(token.encode(), channel_token_for(sync_id).encode())
 
 
 async def handle_gcal_webhook(

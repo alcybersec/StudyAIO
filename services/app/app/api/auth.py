@@ -560,22 +560,29 @@ async def mfa_disable(
 
 
 @router.get("/oauth/{provider}")
-async def oauth_redirect(provider: str) -> Response:
+@limiter.limit(lambda: "10/minute")
+async def oauth_redirect(request: Request, provider: str) -> Response:
     """Redirect the user to an OAuth provider's consent screen.
 
     Generates a CSRF state token, stores it in Redis, mirrors it into a
     short-lived cookie so the callback can tell this browser from any other,
     and returns a redirect to the provider's authorization URL.
+
+    The authorization URL is built (which checks the provider is configured)
+    *before* the state is stored, so an unconfigured provider writes nothing to
+    Redis. Limited to 10/minute per client address: a real sign-in needs one
+    hit, and Redis also backs the auth limiter, so unbounded state writes
+    would become a login outage.
     """
     if provider not in VALID_PROVIDERS:
         raise HTTPException(status_code=400, detail=f"Unknown OAuth provider: {provider}")
 
+    state = generate_oauth_state()
     try:
-        state = generate_oauth_state()
-        await store_oauth_state(state, provider)
         url = build_authorize_url(provider, state)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await store_oauth_state(state, provider)
 
     logger.info("oauth_redirect", provider=provider)
     redirect = RedirectResponse(url=url, status_code=302)
