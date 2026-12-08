@@ -6,7 +6,7 @@ the deployment is multi-user and the operator has not opted in. Whether a spawn
 test reaches the CLI therefore depends on the uid pytest runs as: root in CI,
 a developer's uid locally. A floor pin must not change meaning with that.
 
-Neither fixture is autouse. A spawn test names the deployment it is about:
+Neither CLI fixture is autouse. A spawn test names the deployment it is about:
 
 * ``cli_shared_uid_opt_in`` -- the F deployment that still spawns: a non-root
   AI pool (uid 999) whose operator set ``CLAUDE_CLI_SHARED_UID_ACCEPTED=true``.
@@ -39,6 +39,24 @@ def _deployment(monkeypatch: pytest.MonkeyPatch, *, euid: int, opt_in: bool) -> 
         monkeypatch.setenv(OPT_IN, "true")
     else:
         monkeypatch.delenv(OPT_IN, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_sse_exit_event():
+    """Leave no loop-bound sse_starlette state behind (R-064).
+
+    ``sse_starlette.sse.AppStatus.should_exit_event`` is a class attribute that
+    the first ``EventSourceResponse`` lazily sets to an event bound to the
+    running loop. The route sweeps here reach the chat stream routes, so without
+    a reset the next SSE test in the same process (on a fresh loop) fails with
+    "bound to a different event loop". Clearing it before and after every floor
+    test lets sse_starlette create a fresh event on whichever loop runs next.
+    """
+    from sse_starlette.sse import AppStatus
+
+    AppStatus.should_exit_event = None
+    yield
+    AppStatus.should_exit_event = None
 
 
 @pytest.fixture
