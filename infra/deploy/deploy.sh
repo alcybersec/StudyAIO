@@ -34,16 +34,16 @@ set -euo pipefail
 # select_stale_app_refs KEEP CURRENT_TAG OWNER < listing
 #   listing: one image per line, TAB-separated: repository, tag, created
 #            (docker images --format '{{.Repository}}\t{{.Tag}}\t{{.CreatedAt}}')
-#   prints:  repository:tag of every APP image (ghcr.io/OWNER/studyaio-api and
-#            studyaio-ui) whose tag is not among the KEEP most recent releases,
+#   prints:  repository:tag of every APP image (ghcr.io/OWNER/studyaio-api,
+#            studyaio-api-slim and studyaio-ui) whose tag is not among the KEEP most recent releases,
 #            CURRENT_TAG always being one of them. A "release" is a tag; recency
 #            is the newest creation time of any app image carrying it. Images
 #            of other repositories (db, redis, ...) are never listed.
 select_stale_app_refs() {
     local keep="$1" current="$2" owner="$3"
     awk -F'\t' -v keep="$keep" -v cur="$current" -v owner="$owner" '
-        BEGIN { api = "ghcr.io/" owner "/studyaio-api"; ui = "ghcr.io/" owner "/studyaio-ui" }
-        ($1 == api || $1 == ui) {
+        BEGIN { api = "ghcr.io/" owner "/studyaio-api"; slim = "ghcr.io/" owner "/studyaio-api-slim"; ui = "ghcr.io/" owner "/studyaio-ui" }
+        ($1 == api || $1 == slim || $1 == ui) {
             n++; refs[n] = $1 ":" $2; tags[n] = $2
             if ($2 != "<none>" && $3 > newest[$2]) newest[$2] = $3
         }

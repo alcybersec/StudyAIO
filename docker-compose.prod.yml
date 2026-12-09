@@ -9,11 +9,19 @@
 #   - DB and Redis ports not exposed to host
 #   - All services restart automatically
 #
+# The api/worker/beat image is studyaio-api-slim: the same Dockerfile built with
+# INSTALL_CLAUDE_CLI=false (no nodejs/npm/Claude Code CLI). This instance runs its
+# AI pools non-root, where the adapter refuses the claude_code backend anyway.
+# With no CLI, worker and worker-ondemand mount no Claude login, so a
+# compromised worker has none to read.
+# Self-hosters (docker-compose.selfhosted.yml) keep pulling studyaio-api, which
+# includes the CLI.
+#
 # GHCR_OWNER / IMAGE_TAG are read from the environment (or .env). The deploy
 # pipeline pins IMAGE_TAG to the built commit SHA.
 
 x-worker-deploy: &worker-deploy
-  image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api:${IMAGE_TAG:-latest}
+  image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
   pull_policy: always
   restart: unless-stopped
 
@@ -51,7 +59,7 @@ services:
     restart: unless-stopped
 
   api:
-    image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api:${IMAGE_TAG:-latest}
+    image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
     stop_grace_period: 35s
@@ -79,17 +87,6 @@ services:
     command: celery -A app.worker:celery_app worker --loglevel=info -Q pipeline,celery -n pipeline@%h --concurrency=4
     volumes: !override
       - ./data:/app/data
-      # Claude CLI comes from the image — never bind-mount a host binary here
-      # (see the note in docker-compose.yml). Credentials only.
-      # Credentials come ONLY from the dedicated service-login directory
-      # (STUDYAIO_CLAUDE_LOGIN_DIR, see scripts/setup-claude-login.sh), never
-      # the operator's personal ~/.claude (R-025: transcripts, history and
-      # plugins must not be visible to a worker that feeds untrusted text to
-      # `claude -p`). Read-only on purpose: a writable mount would let a
-      # compromised worker plant hooks into the host's Claude config.
-      - ${STUDYAIO_CLAUDE_LOGIN_DIR:-/opt/studyaio/claude-login}/.credentials.json:/root/.claude/.credentials.json:ro
-      - ${STUDYAIO_CLAUDE_LOGIN_DIR:-/opt/studyaio/claude-login}/settings.json:/root/.claude/settings.json:ro
-      - ${STUDYAIO_CLAUDE_LOGIN_DIR:-/opt/studyaio/claude-login}:/run/claude-host:ro
     environment:
       <<: [*worker-environment, *claude-environment]
       WORKER_METRICS_PORT: "9101"
@@ -107,17 +104,6 @@ services:
     command: celery -A app.worker:celery_app worker --loglevel=info -Q ai_ondemand -n ondemand@%h --concurrency=2
     volumes: !override
       - ./data:/app/data
-      # Claude CLI comes from the image — never bind-mount a host binary here
-      # (see the note in docker-compose.yml). Credentials only.
-      # Credentials come ONLY from the dedicated service-login directory
-      # (STUDYAIO_CLAUDE_LOGIN_DIR, see scripts/setup-claude-login.sh), never
-      # the operator's personal ~/.claude (R-025: transcripts, history and
-      # plugins must not be visible to a worker that feeds untrusted text to
-      # `claude -p`). Read-only on purpose: a writable mount would let a
-      # compromised worker plant hooks into the host's Claude config.
-      - ${STUDYAIO_CLAUDE_LOGIN_DIR:-/opt/studyaio/claude-login}/.credentials.json:/root/.claude/.credentials.json:ro
-      - ${STUDYAIO_CLAUDE_LOGIN_DIR:-/opt/studyaio/claude-login}/settings.json:/root/.claude/settings.json:ro
-      - ${STUDYAIO_CLAUDE_LOGIN_DIR:-/opt/studyaio/claude-login}:/run/claude-host:ro
     environment:
       <<: [*worker-environment, *claude-environment]
       WORKER_METRICS_PORT: "9101"
@@ -154,7 +140,7 @@ services:
       - /tmp/prometheus:mode=1777
 
   beat:
-    image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api:${IMAGE_TAG:-latest}
+    image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
     volumes: !override

@@ -761,6 +761,15 @@ default. `scripts/preflight-check.sh` warns when `AGENT_BACKEND=claude_code` on 
 multi-user stack without the opt-in. The planned fix is option B, a Claude CLI
 sidecar with its own uid, after which the opt-in goes away.
 
+**Slim image without the CLI.** `services/app/Dockerfile` takes a build arg,
+`INSTALL_CLAUDE_CLI` (default `true`). With `--build-arg INSTALL_CLAUDE_CLI=false` it
+skips nodejs, npm and the Claude Code CLI, about 1 GB smaller (4.59 GB to 3.54 GB
+measured), and the `claude --version` build gate. CI publishes both: `studyaio-api`
+keeps the CLI and is what `docker-compose.selfhosted.yml` pulls, and
+`studyaio-api-slim` is what `docker-compose.prod.yml` pulls. Only use the slim image
+when the AI pools run non-root and the `claude_code` backend is unused; a root pool
+with `CLAUDE_CLI_UID` needs the default image.
+
 **One-time host actions for the first non-root deploy.** Ownership only; nothing is
 deleted. On the host, as root (or via sudo):
 

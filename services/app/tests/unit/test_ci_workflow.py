@@ -32,7 +32,7 @@ GATED = (
     "frontend-checks",
     "e2e-tests",
 )
-PUBLISH = ("build-api", "build-ui", "deploy-selfhosted")
+PUBLISH = ("build-api", "build-api-slim", "build-ui", "deploy-selfhosted")
 MAIN_ONLY = ("credential-scope-probe",)
 NIGHTLY = ("dependency-audit", "image-rescan", "renovate")
 WEEKLY = ("gitleaks-history",)

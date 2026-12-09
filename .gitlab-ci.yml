@@ -25,7 +25,7 @@
 #
 # Credential map (CI variables are protected AND environment-scoped):
 #   environment `registry`   -> GHCR_TOKEN, VITE_SENTRY_DSN (if defined)
-#                               jobs: build-api, build-ui
+#                               jobs: build-api, build-api-slim, build-ui
 #   environment `production` -> DEPLOY_SSH_KEY (file), DEPLOY_HOST, DEPLOY_USER,
 #                               DEPLOY_SSH_PORT, DEPLOY_DIR,
 #                               DEPLOY_KNOWN_HOSTS (file)     jobs: deploy-selfhosted
@@ -563,6 +563,21 @@ build-api:
     IMAGE_NAME: studyaio-api
     BUILD_CONTEXT: services/app
 
+# Same Dockerfile, built with INSTALL_CLAUDE_CLI=false and published as its own
+# repository (studyaio-api-slim, same sha tag). docker-compose.prod.yml, the
+# deployed overlay, pulls this one; studyaio-api above keeps the Claude Code CLI
+# for self-hosters (docker-compose.selfhosted.yml). The shell runner shares one
+# daemon, so the layers before the optional CLI step are cache hits after
+# build-api. Not chained behind build-api with `needs:`: both are gated by the
+# same checks, and the deploy waits for both.
+build-api-slim:
+  extends: .ghcr-build
+  needs: [backend-tests, test-floor, integration-tests, dependency-audit, summary-eval, secret-scan]
+  variables:
+    IMAGE_NAME: studyaio-api-slim
+    BUILD_CONTEXT: services/app
+    EXTRA_BUILD_ARGS: --build-arg INSTALL_CLAUDE_CLI=false
+
 build-ui:
   extends: .ghcr-build
   needs: [frontend-checks, e2e-tests, dependency-audit, summary-eval, secret-scan]
@@ -582,7 +597,7 @@ deploy-selfhosted:
   # must not move under it. Bump tag and digest together.
   image: alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
   interruptible: false          # never cancel a deploy midway
-  needs: [build-api, build-ui, e2e-tests, dependency-audit, summary-eval, secret-scan]
+  needs: [build-api, build-api-slim, build-ui, e2e-tests, dependency-audit, summary-eval, secret-scan]
   # Auto-deploys on main, matching the previous GitHub behaviour. The first run
   # was gated manual while deploy.sh was unproven; it succeeded on
   # 2026-09-27 (verified on the prod host: .env pinned to the tested tag, all four app
@@ -675,7 +690,7 @@ image-rescan:
       ignore=""
       if [ -f infra/trivyignore.yaml ]; then ignore="--ignorefile infra/trivyignore.yaml"; fi
       rc=0
-      for img in studyaio-api studyaio-ui; do
+      for img in studyaio-api studyaio-api-slim studyaio-ui; do
         trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
           $ignore --exit-code 1 "ghcr.io/$GHCR_OWNER/$img:latest" || rc=1
       done
