@@ -236,3 +236,25 @@ def no_real_database():
         yield
     finally:
         event.remove(engine, "do_connect", _refuse)
+
+
+@pytest.fixture(autouse=True)
+def _reset_sse_exit_event():
+    """Leave no loop-bound sse_starlette state behind (R-064b).
+
+    ``sse_starlette.sse.AppStatus.should_exit_event`` is a class attribute that
+    the first ``EventSourceResponse`` lazily binds to the running loop and never
+    clears, so a later SSE test in the same process on a fresh loop fails with
+    "bound to a different event loop". Clearing it before and after every test
+    lets sse_starlette create a fresh event on whichever loop runs next.
+    Mirrors ``tests/safety/conftest.py::_reset_sse_exit_event``.
+    """
+    try:
+        from sse_starlette.sse import AppStatus
+    except ImportError:  # pragma: no cover - sse_starlette is a hard dependency
+        yield
+        return
+
+    AppStatus.should_exit_event = None
+    yield
+    AppStatus.should_exit_event = None
