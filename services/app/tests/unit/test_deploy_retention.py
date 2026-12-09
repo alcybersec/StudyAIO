@@ -15,6 +15,7 @@ import pytest
 SCRIPT = Path(__file__).parents[4] / "infra" / "deploy" / "deploy.sh"
 OWNER = "acme"
 API = f"ghcr.io/{OWNER}/studyaio-api"
+SLIM = f"ghcr.io/{OWNER}/studyaio-api-slim"
 UI = f"ghcr.io/{OWNER}/studyaio-ui"
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
@@ -73,6 +74,15 @@ class TestSelection:
                 f"{API}:aaaaaaa",
             ]
         )
+
+    def test_slim_api_repository_is_pruned_like_the_others(self):
+        """The deployed overlay pulls studyaio-api-slim; its old tags must not pile up."""
+        rows = _listing(
+            (SLIM, "eeeeeee", _t(12)),
+            (SLIM, "ddddddd", _t(11)),
+            (SLIM, "ccccccc", _t(10)),
+        )
+        assert _select(rows, 2, "eeeeeee") == [f"{SLIM}:ccccccc"]
 
     def test_never_lists_non_app_images(self):
         stale = _select(FIVE_RELEASES, 1, "eeeeeee")

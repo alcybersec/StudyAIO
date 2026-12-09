@@ -9,11 +9,17 @@
 #   - DB and Redis ports not exposed to host
 #   - All services restart automatically
 #
+# The api/worker/beat image is studyaio-api-slim: the same Dockerfile built with
+# INSTALL_CLAUDE_CLI=false (no nodejs/npm/Claude Code CLI). This instance runs its
+# AI pools non-root, where the adapter refuses the claude_code backend anyway.
+# Self-hosters (docker-compose.selfhosted.yml) keep pulling studyaio-api, which
+# includes the CLI.
+#
 # GHCR_OWNER / IMAGE_TAG are read from the environment (or .env). The deploy
 # pipeline pins IMAGE_TAG to the built commit SHA.
 
 x-worker-deploy: &worker-deploy
-  image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api:${IMAGE_TAG:-latest}
+  image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
   pull_policy: always
   restart: unless-stopped
 
@@ -51,7 +57,7 @@ services:
     restart: unless-stopped
 
   api:
-    image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api:${IMAGE_TAG:-latest}
+    image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
     stop_grace_period: 35s
@@ -154,7 +160,7 @@ services:
       - /tmp/prometheus:mode=1777
 
   beat:
-    image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api:${IMAGE_TAG:-latest}
+    image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
     volumes: !override

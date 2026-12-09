@@ -36,15 +36,12 @@ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da52
 WORKDIR /app
 
 # Only runtime C libs (no compiler, no headers)
-# nodejs + npm needed for Claude Code CLI
 # libreoffice-{impress,writer} render PPTX/DOCX to PDF for inline preview.
 # Fonts: liberation (Arial/Times/Courier metrics), carlito (=Calibri) and
 # caladea (=Cambria) so Office decks substitute with matching glyph widths —
 # without these, LibreOffice picks a mismatched fallback and text renders gappy.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
-    nodejs \
-    npm \
     libreoffice-impress \
     libreoffice-writer \
     fonts-liberation \
@@ -52,15 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-crosextra-caladea \
     fonts-dejavu-core \
     && fc-cache -f \
-    && npm install -g @anthropic-ai/claude-code@2.1.286 \
-    && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
-
-# Fail the build if the CLI is not runnable. The npm package ships a stub at
-# bin/claude.exe that its postinstall replaces with the native binary for this
-# platform; if that step is skipped the stub stays in place — a JS file with a
-# .exe extension — and every invocation dies with ERR_UNKNOWN_FILE_EXTENSION.
-RUN claude --version
 
 # pg_dump for the beat-scheduled backup (scripts/backup.sh, GL#24). It must be
 # the SERVER's major version (pgvector/pgvector:pg16): pg_dump refuses a server
@@ -181,6 +170,39 @@ RUN su -s /bin/sh studyaio -c 'python /tmp/bake/load.py' \
 LABEL org.opencontainers.image.source="https://github.com/alcybersec/StudyAIO"
 LABEL org.opencontainers.image.description="StudyAIO API + Celery worker"
 LABEL org.opencontainers.image.licenses="MIT"
+
+# === Optional: Claude Code CLI (build arg INSTALL_CLAUDE_CLI, default true) ===
+#
+# Only the `claude_code` backend uses the CLI, and the adapter refuses that
+# backend unless the AI worker runs as root with CLAUDE_CLI_UID, or the operator
+# accepts a shared uid (see claude_cli_unavailable_reason). An instance whose
+# workers run non-root and accept neither never spawns it, so nodejs, npm and
+# the package are dead weight there: build with
+# `--build-arg INSTALL_CLAUDE_CLI=false`. The default keeps the CLI, so a
+# self-hoster building or pulling the default image is unaffected.
+#
+# Nothing else in the image uses node (LibreOffice, the extractors and the app
+# are Python/C). This step sits after every shared layer on purpose, so the two
+# variants share the dependency, apt and embedding-model layers and differ only
+# here and in the final COPY.
+#
+# The `claude --version` gate fails the build if the CLI is not runnable: the
+# npm package ships a stub at bin/claude.exe that its postinstall replaces with
+# the native binary for this platform; if that step is skipped the stub stays in
+# place (a JS file with a .exe extension) and every invocation dies with
+# ERR_UNKNOWN_FILE_EXTENSION. The slim variant has no gate: no CLI to check.
+ARG INSTALL_CLAUDE_CLI=true
+RUN if [ "$INSTALL_CLAUDE_CLI" = "true" ]; then \
+        set -eux; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends nodejs npm; \
+        npm install -g @anthropic-ai/claude-code@2.1.286 ; \
+        npm cache clean --force; \
+        rm -r /var/lib/apt/lists/*; \
+        claude --version; \
+    else \
+        echo "INSTALL_CLAUDE_CLI=${INSTALL_CLAUDE_CLI}: building without the Claude Code CLI"; \
+    fi
 
 COPY . .
 
