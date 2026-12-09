@@ -15,6 +15,14 @@ from app.services import settings_service
 USER_ID = "user-001"
 REASON = "the Claude Code backend is unavailable: test reason"
 PROBE = "app.agents.claude_code.claude_cli_unavailable_reason"
+WHICH = "app.services.settings_service.shutil.which"
+
+
+@pytest.fixture(autouse=True)
+def _cli_installed():
+    """Default to an image that ships the CLI; the binary tests override this."""
+    with patch(WHICH, return_value="/usr/local/bin/claude"):
+        yield
 
 
 def _row(stored: dict) -> MagicMock:
@@ -51,6 +59,34 @@ class TestAvailabilityHelper:
     def test_unavailable_carries_reason(self):
         with patch(PROBE, return_value=REASON):
             assert settings_service.claude_code_availability() == (False, REASON)
+
+
+class TestBinaryPresence:
+    """IMG-01b: a slim image (no CLI) is unavailable even when the uid checks pass."""
+
+    def test_missing_binary_is_unavailable_with_secret_free_reason(self):
+        with patch(PROBE, return_value=None), patch(WHICH, return_value=None):
+            available, reason = settings_service.claude_code_availability()
+        assert available is False
+        assert reason is not None
+        assert "built without the Claude Code CLI" in reason
+
+    def test_binary_looked_up_by_configured_path(self):
+        with (
+            patch(PROBE, return_value=None),
+            patch(WHICH, return_value="/opt/x/claude") as which,
+            patch.object(settings_service.settings, "claude_code_path", "/opt/x/claude"),
+        ):
+            assert settings_service.claude_code_availability() == (True, None)
+        which.assert_called_once_with("/opt/x/claude")
+
+    def test_uid_reason_wins_over_binary_check(self):
+        with patch(PROBE, return_value=REASON), patch(WHICH, return_value=None):
+            assert settings_service.claude_code_availability() == (False, REASON)
+
+    def test_present_binary_keeps_existing_behaviour(self):
+        with patch(PROBE, return_value=None), patch(WHICH, return_value="/usr/bin/claude"):
+            assert settings_service.claude_code_availability() == (True, None)
 
 
 @pytest.mark.asyncio

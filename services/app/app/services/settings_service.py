@@ -23,6 +23,7 @@ Credentials are therefore write-only: `get_user_settings` returns
 
 import asyncio
 import json
+import shutil
 from datetime import UTC, datetime
 from typing import Any
 
@@ -138,6 +139,11 @@ _VALIDATORS: dict[str, tuple[type, Any, Any]] = {
 }
 
 
+_CLI_MISSING_REASON = (
+    "the Claude Code backend is unavailable: this image was built without the Claude Code CLI."
+)
+
+
 def claude_code_availability() -> tuple[bool, str | None]:
     """Whether the Claude Code backend may be chosen on this deployment.
 
@@ -148,7 +154,9 @@ def claude_code_availability() -> tuple[bool, str | None]:
     answer is only right when both read the same inputs, i.e. the API and the AI
     pool share the same env file and run as the same user (the compose stacks run
     both as the image's ``studyaio``, uid 999). It never spawns anything and never
-    calls `get_agent`.
+    calls `get_agent`. The binary check is a `shutil.which` lookup of
+    ``claude_code_path`` (a PATH name or an absolute path to an executable), so a
+    slim image built without the CLI reports unavailable instead of failing later.
 
     Returns:
         ``(available, reason)``; ``reason`` is secret-free and None when available.
@@ -156,6 +164,8 @@ def claude_code_availability() -> tuple[bool, str | None]:
     from app.agents.claude_code import claude_cli_unavailable_reason  # lazy: heavy module
 
     reason = claude_cli_unavailable_reason()
+    if reason is None and shutil.which(str(get_effective_setting("claude_code_path"))) is None:
+        reason = _CLI_MISSING_REASON
     return reason is None, reason
 
 
