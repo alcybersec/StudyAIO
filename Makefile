@@ -39,7 +39,7 @@ restore:
 preflight:
 	bash scripts/preflight-check.sh
 
-# Same checks for the homelab prod overlay (slim image, no Claude login).
+# Same checks for the prod overlay (slim image, no Claude login).
 preflight-prod:
 	COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml bash scripts/preflight-check.sh
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # StudyAIO — dedicated Claude service-login directory (GL#8 / R-025 / R-026).
-# Self-host and dev only. The homelab prod overlay (docker-compose.prod.yml) runs
+# Self-host and dev only. The prod overlay (docker-compose.prod.yml) runs
 # the slim image with no Claude Code CLI and mounts no login: do not run this there.
 #
 #

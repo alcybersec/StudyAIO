@@ -481,7 +481,7 @@ Before deploying, validate your `.env` file:
 
 ```bash
 make preflight          # self-host / dev
-make preflight-prod     # homelab prod overlay (slim image: skips the Claude login check)
+make preflight-prod     # prod overlay (slim image: skips the Claude login check)
 # Or: bash scripts/preflight-check.sh  (reads COMPOSE_FILE from the env or .env to tell the stacks apart)
 ```
 
@@ -651,7 +651,7 @@ non-zero `celery` that never drains means no worker is consuming it.
 
 ## Claude service login
 
-> **Self-host and dev only.** The homelab prod overlay (`docker-compose.prod.yml`)
+> **Self-host and dev only.** The prod overlay (`docker-compose.prod.yml`)
 > runs the slim image (`studyaio-api-slim`), which has **no Claude Code CLI** and
 > mounts **no Claude login**. Nothing in this section applies there: do not run
 > `setup-claude-login.sh` and do not create the login directory. Prod users pick an

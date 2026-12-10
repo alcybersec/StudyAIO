@@ -252,7 +252,7 @@ fi
 # root-owned directories in place of the single-file mounts.
 #
 # Which stack is being checked is read from COMPOSE_FILE (process env first, then
-# the env file), the variable Compose itself uses to pick its files. The homelab
+# the env file), the variable Compose itself uses to pick its files. The
 # prod overlay (docker-compose.prod.yml) runs the slim image, which has no Claude
 # Code CLI and mounts no login, so there is nothing to check there. Self-host and
 # dev (no COMPOSE_FILE, or any other overlay) keep the full check. `make
