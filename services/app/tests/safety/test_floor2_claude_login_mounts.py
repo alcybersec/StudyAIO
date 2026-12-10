@@ -20,6 +20,10 @@ overlay that mounts a Claude directory fails here before it ships:
   mount at ``/run/claude-host`` and ``CLAUDE_HOST_CREDENTIALS_FILE`` pointing
   into it, so the GL#8 retry re-reads a path that tracks rename-over refreshes
   instead of the single-file mount's pinned inode;
+* IMG-02: a pool whose image CI builds with ``INSTALL_CLAUDE_CLI=false`` (the
+  slim api image) may drop the login paths but never repoint them, and mounts
+  no login at all; the Dockerfile default keeps the CLI, and only the slim CI
+  build turns it off;
 * no compose file or ``.env.example`` line still names ``CLAUDE_CONFIG_DIR`` or
   ``~/.claude`` as a mount source.
 
@@ -153,6 +157,132 @@ def _cases() -> list[tuple[str, str, tuple[str, str, str]]]:
     return cases
 
 
+# ── IMG-02: which services ship the Claude CLI ───────────────────────────
+#
+# The slim api image (``INSTALL_CLAUDE_CLI=false``) has no ``claude`` binary, so a
+# pool running it has no use for the login paths and may drop them. Which image
+# is slim is read from the tracked CI file, never from a list of compose file
+# names here: an overlay is exempt only because the image it runs is built
+# without the CLI, so a future overlay on the full image stays pinned.
+
+CI_FILE = REPO_ROOT / ".gitlab-ci.yml"
+API_DOCKERFILE = SERVICE_ROOT / "Dockerfile"
+API_BUILD_CONTEXT = "services/app"
+CLI_ARG = "INSTALL_CLAUDE_CLI"
+_CI_CLI_ARG = re.compile(rf"--build-arg[ =]{CLI_ARG}=(\S+)")
+_MISSING = object()
+
+
+def _ci_api_images() -> dict[str, bool]:
+    """``IMAGE_NAME`` -> ships the CLI, for every CI job that builds the api image.
+
+    An image name built twice counts as shipping the CLI if either build does,
+    so a name collision can only narrow the exemption, never widen it.
+    """
+    images: dict[str, bool] = {}
+    for job in _load(CI_FILE).values():
+        variables = _untag(job.get("variables")) if isinstance(job, dict) else None
+        if not isinstance(variables, dict) or "IMAGE_NAME" not in variables:
+            continue
+        if str(variables.get("BUILD_CONTEXT", "")).rstrip("/") != API_BUILD_CONTEXT:
+            continue
+        values = _CI_CLI_ARG.findall(str(variables.get("EXTRA_BUILD_ARGS") or ""))
+        ships = all(v.strip("\"'") == "true" for v in values)  # absent -> Dockerfile default
+        name = str(variables["IMAGE_NAME"])
+        images[name] = images.get(name, False) or ships
+    return images
+
+
+def _slim_images() -> frozenset[str]:
+    return frozenset(name for name, ships in _ci_api_images().items() if not ships)
+
+
+def _image_repo(image: object) -> str:
+    """``ghcr.io/${OWNER:-x}/studyaio-api-slim:${TAG:-latest}`` -> ``studyaio-api-slim``."""
+    last = str(image or "").rsplit("/", 1)[-1]
+    return last.split("@", 1)[0].split(":", 1)[0]
+
+
+def _raw_env(service: dict) -> tuple[dict[str, object], bool]:
+    """The environment with values untouched (``None`` = pass-through, ``_Tagged`` = reset)."""
+    raw = service.get("environment")
+    overridden = isinstance(raw, _Tagged)
+    raw = _untag(raw) or {}
+    if isinstance(raw, list):
+        raw = dict(item.split("=", 1) if "=" in item else (item, None) for item in map(str, raw))
+    return {str(k): v for k, v in raw.items()}, overridden
+
+
+class _Effective:
+    """A service as compose runs it with one file layered on base (base alone for base).
+
+    A later overlay (``docker-compose.production.yml`` sits on the self-host
+    one) is still read against base alone; each file is checked on its own.
+    """
+
+    def __init__(self, path: pathlib.Path, name: str) -> None:
+        own = (_load(path).get("services") or {}).get(name) or {}
+        base = {}
+        if path.relative_to(REPO_ROOT).as_posix() != BASE:
+            base = (_load(REPO_ROOT / BASE).get("services") or {}).get(name) or {}
+
+        def pick(key: str) -> object:
+            if key in own:
+                value = own[key]
+                return None if isinstance(value, _Tagged) and value.tag == "reset" else value
+            return base.get(key)
+
+        self.image = _untag(pick("image"))
+        self.build = _untag(pick("build"))
+        self.pull_policy = str(_untag(pick("pull_policy")) or "")
+
+        env, overridden = _raw_env(own)
+        merged = {} if overridden else _raw_env(base)[0]
+        for key, value in env.items():
+            if isinstance(value, _Tagged) and value.tag == "reset":
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        self.env = merged
+
+        own_vols = own.get("volumes")
+        if isinstance(own_vols, _Tagged):
+            vols = [] if own_vols.tag == "reset" else _volumes(own)
+        else:
+            vols = _volumes(base) + _volumes(own)
+        self.claude_mounts = [v for v in vols if _is_claude(v[0], v[1])]
+
+    def build_args_cli(self) -> object:
+        args = self.build.get("args") if isinstance(self.build, dict) else None
+        if isinstance(args, list):
+            args = dict(a.split("=", 1) if "=" in a else (a, None) for a in map(str, args))
+        return (args or {}).get(CLI_ARG, _MISSING)
+
+    def runs_slim_image(self, slim: frozenset[str]) -> bool:
+        """The image named is a CLI-less build (whatever else the service says)."""
+        return _image_repo(self.image) in slim if self.image else False
+
+    def ships_cli(self, slim: frozenset[str]) -> bool:
+        """False only when what this service runs is provably built without the CLI.
+
+        The image must be a slim one, and compose must not build it from the
+        Dockerfile default instead: with a ``build:`` still in effect, only
+        ``pull_policy: always`` or ``INSTALL_CLAUDE_CLI=false`` in its args keeps
+        a local full build from being tagged with the slim name.
+        """
+        if not self.runs_slim_image(slim):
+            return True
+        if not self.build:
+            return False
+        if self.pull_policy == "always":
+            return False
+        return str(self.build_args_cli()).lower() != "false"
+
+
+def _services(path: pathlib.Path) -> list[str]:
+    return sorted((_load(path).get("services") or {}).keys())
+
+
 def test_floor2_compose_volume_parser_reads_the_dedicated_dir_mounts():
     """Guard the guard: the parser sees each AI pool's three Claude mounts in base."""
     base = [c for c in _cases() if c[0] == BASE]
@@ -196,6 +326,10 @@ def test_floor2_pinned_credentials_file_is_paired_with_the_tracking_dir_mount():
     ``CLAUDE_HOST_CREDENTIALS_FILE``, which must point into the directory
     mount at ``/run/claude-host`` (a directory bind tracks renames), and the
     variable must survive every overlay's merge.
+
+    IMG-02: a pool whose image is built without the CLI (see ``_Effective``)
+    may drop the variable, since nothing in it reads a login. It may never
+    repoint it. Base compose builds the full image, so it is never exempt.
     """
     per_service: dict[tuple[str, str], set[str]] = {}
     for f, svc, (_src, dst, _mode) in _cases():
@@ -215,18 +349,121 @@ def test_floor2_pinned_credentials_file_is_paired_with_the_tracking_dir_mount():
             f"{BASE}: {svc} CLAUDE_HOST_CREDENTIALS_FILE must be {want!r}, "
             f"got {base_env.get('CLAUDE_HOST_CREDENTIALS_FILE')!r}"
         )
+    slim = _slim_images()
+    bad = []
     for path in _compose_files():
-        services = _load(path).get("services") or {}
         rel = path.relative_to(REPO_ROOT).as_posix()
-        for svc in sorted(CLAUDE_LOGIN_SERVICES):
-            worker = services.get(svc) or {}
-            if "environment" not in worker:
+        for svc in sorted(CLAUDE_LOGIN_SERVICES & set(_services(path))):
+            eff = _Effective(path, svc)
+            value = eff.env.get("CLAUDE_HOST_CREDENTIALS_FILE", _MISSING)
+            if value is _MISSING and not eff.ships_cli(slim):
+                continue  # IMG-02: no CLI in this image, nothing reads the login
+            if value != want:
+                shown = "dropped" if value is _MISSING else repr(value)
+                bad.append(f"{rel}: {svc} CLAUDE_HOST_CREDENTIALS_FILE is {shown}, want {want!r}")
+    assert not bad, "Floor 2 (GL#8):\n" + "\n".join(bad)
+
+
+def test_floor2_the_api_dockerfile_installs_the_claude_cli_by_default():
+    """IMG-02: ``ARG INSTALL_CLAUDE_CLI=true`` in the final stage guards the CLI install.
+
+    Self-host and dev build or pull this Dockerfile with no build arg. A default
+    flipped to ``false``, a second ``ARG`` overriding it, or an inverted guard
+    would ship them an image without the CLI and nothing else would notice.
+    """
+    text = API_DOCKERFILE.read_text()
+    joined = re.sub(r"\\\n", " ", text)
+    instructions = [ln.strip() for ln in joined.splitlines() if ln.strip() and ln.strip()[0] != "#"]
+    final = max(i for i, ln in enumerate(instructions) if re.match(r"FROM\s", ln, re.I))
+    stage = instructions[final:]
+
+    decls = [ln for ln in instructions if re.match(rf"ARG\s+{CLI_ARG}\b", ln, re.I)]
+    assert len(decls) == 1, f"Floor 2 (IMG-02): want one ARG {CLI_ARG}, found {decls}"
+    m = re.fullmatch(rf"ARG\s+{CLI_ARG}=[\"']?(\w*)[\"']?", decls[0], re.I)
+    assert m and m[1] == "true", (
+        f"Floor 2 (IMG-02): the Dockerfile default must keep the CLI, got {decls[0]!r}"
+    )
+    assert decls[0] in stage, f"ARG {CLI_ARG} is not in the final stage, so it is not in scope"
+
+    installs = [ln for ln in stage if "@anthropic-ai/claude-code" in ln]
+    assert len(installs) == 1, f"expected one CLI install RUN in the final stage, got {installs}"
+    guard = re.search(
+        rf"if \[ \"\${{?{CLI_ARG}}}?\" = \"true\" \]; then(?P<body>.*?)\belse\b", installs[0]
+    )
+    assert guard and "@anthropic-ai/claude-code" in guard["body"], (
+        f'Floor 2 (IMG-02): the CLI install is not the `= "true"` branch: {installs[0]!r}'
+    )
+    assert stage.index(decls[0]) < stage.index(installs[0]), "ARG declared after its use"
+
+
+# A value assigned to the build arg anywhere: ``ARG X=v``, ``--build-arg X=v``,
+# a compose ``args`` entry ``X: v`` / ``- X=v``. A ``$X`` / ``${X}`` use is not one.
+_CLI_ASSIGN = re.compile(rf"(?<![\w${{]){CLI_ARG}\s*[=:]\s*[\"']?(\w+)")
+
+
+def test_floor2_only_the_slim_ci_build_turns_the_claude_cli_off():
+    """IMG-02: one CI job builds the api image without the CLI, under its own name.
+
+    Every tracked file outside docs and tests is scanned, so a compose ``build.args``,
+    a Makefile or a script that turns the CLI off fails here. The slim name must
+    differ from every full build's, or the full image's tag would be overwritten.
+    """
+    out = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "grep", "-n", "-I", CLI_ARG, "--", ".", ":!docs", ":!*.md"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    off = []
+    for hit in out.splitlines():
+        rel, _n, line = hit.split(":", 2)
+        if rel.startswith("services/app/tests/") or line.lstrip().startswith("#"):
+            continue
+        off += [f"{rel}: {line.strip()}" for v in _CLI_ASSIGN.findall(line) if v != "true"]
+    ci = CI_FILE.relative_to(REPO_ROOT).as_posix()
+    assert len(off) == 1 and off[0].startswith(f"{ci}: "), (
+        f"Floor 2 (IMG-02): {CLI_ARG} may be turned off only by the slim CI build; found {off}"
+    )
+
+    images = _ci_api_images()
+    slim = sorted(n for n, ships in images.items() if not ships)
+    full = sorted(n for n, ships in images.items() if ships)
+    assert len(slim) == 1, f"Floor 2 (IMG-02): want one slim api image, CI builds {images}"
+    assert full, f"no CI job builds the api image with the CLI; parsed {images}"
+
+
+#: The only compose files that may run the slim image. Adding one is a floor-2
+#: review: self-host and dev must keep the CLI their operators can opt into.
+SLIM_IMAGE_FILES = frozenset({"docker-compose.prod.yml"})
+
+
+def test_floor2_no_stack_that_mounts_a_claude_login_runs_the_slim_image():
+    """IMG-02: the slim image runs only where no Claude login is mounted.
+
+    A login mounted into a pool with no CLI is a credential with no consumer,
+    readable by anything that compromises the pool. Also: only the files in
+    ``SLIM_IMAGE_FILES`` use the slim image, so self-host and dev keep the CLI,
+    and the base AI pools ship it (guarding the classifier itself).
+    """
+    slim = _slim_images()
+    assert slim, "no slim api image found in CI, so this pin proves nothing"
+    bad, users = [], set()
+    for path in _compose_files():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for svc in _services(path):
+            eff = _Effective(path, svc)
+            if not eff.runs_slim_image(slim):
                 continue
-            env, overridden = _environment(worker)
-            if overridden or "CLAUDE_HOST_CREDENTIALS_FILE" in env:
-                assert env.get("CLAUDE_HOST_CREDENTIALS_FILE") == want, (
-                    f"{rel}: {svc} environment drops or repoints CLAUDE_HOST_CREDENTIALS_FILE"
-                )
+            users.add(rel)
+            if eff.claude_mounts:
+                bad.append(f"{rel}: {svc} runs a slim image and mounts {eff.claude_mounts}")
+    assert not bad, "Floor 2 (IMG-02):\n" + "\n".join(bad)
+    assert users <= SLIM_IMAGE_FILES, (
+        f"Floor 2 (IMG-02): {sorted(users - SLIM_IMAGE_FILES)} run the slim image (no CLI); "
+        f"only {sorted(SLIM_IMAGE_FILES)} may"
+    )
+    for svc in sorted(CLAUDE_LOGIN_SERVICES):
+        assert _Effective(REPO_ROOT / BASE, svc).ships_cli(slim), f"{BASE}: {svc} has no CLI"
 
 
 def _live_lines(path: pathlib.Path) -> list[tuple[int, str]]:
