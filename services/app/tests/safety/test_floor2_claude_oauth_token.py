@@ -59,12 +59,16 @@ import structlog
 
 from tests.safety._source import SERVICE_ROOT
 from tests.safety.test_floor2_claude_login_mounts import (
+    _MISSING,
     CLAUDE_LOGIN_SERVICES,
     _as_non_root,
     _compose_files,
+    _Effective,
     _environment,
     _live_lines,
     _load,
+    _services,
+    _slim_images,
 )
 from tests.safety.test_floor2_no_secrets import (
     HOST_SENTINEL,
@@ -304,7 +308,13 @@ TOKEN_FILE_TARGET_DIR = "/run/claude-host/"
 
 
 def test_floor2_only_the_ai_worker_pools_are_told_where_the_setup_token_is():
-    """``CLAUDE_HOST_OAUTH_TOKEN_FILE`` is AI-pool-only and points into the ro login mount."""
+    """``CLAUDE_HOST_OAUTH_TOKEN_FILE`` is AI-pool-only and points into the ro login mount.
+
+    Read per file as compose merges it onto base. An AI pool that ships the CLI
+    may not drop it (``environment: !override`` or a ``!reset`` value included);
+    IMG-02: a pool whose image is built without the CLI may, since nothing in it
+    reads the token. Repointing it outside the mount fails everywhere.
+    """
     base = _load(REPO_ROOT / "docker-compose.yml")["services"]
     for svc in sorted(CLAUDE_LOGIN_SERVICES):
         base_env, _ = _environment(base[svc])
@@ -313,17 +323,20 @@ def test_floor2_only_the_ai_worker_pools_are_told_where_the_setup_token_is():
             f"docker-compose.yml: {svc} has no CLAUDE_HOST_OAUTH_TOKEN_FILE under "
             f"{TOKEN_FILE_TARGET_DIR}; this pin would prove nothing"
         )
+    slim = _slim_images()
     bad = []
     for path in _compose_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
-        for name, service in (_load(path).get("services") or {}).items():
-            env, _ = _environment(service or {})
-            value = env.get("CLAUDE_HOST_OAUTH_TOKEN_FILE")
-            if value is None:
-                continue
+        for name in _services(path):
+            eff = _Effective(path, name)
+            value = eff.env.get("CLAUDE_HOST_OAUTH_TOKEN_FILE", _MISSING)
             if name not in CLAUDE_LOGIN_SERVICES:
-                bad.append(f"{rel}: {name} is told where the setup token is")
-            elif not value.startswith(TOKEN_FILE_TARGET_DIR):
+                if value is not _MISSING:
+                    bad.append(f"{rel}: {name} is told where the setup token is")
+            elif value is _MISSING:
+                if eff.ships_cli(slim):
+                    bad.append(f"{rel}: {name} ships the CLI but drops the setup token path")
+            elif value is None or not str(value).startswith(TOKEN_FILE_TARGET_DIR):
                 bad.append(f"{rel}: {name} reads the setup token from {value!r}")
     assert not bad, "Floor 2 (R-026):\n" + "\n".join(bad)
 
