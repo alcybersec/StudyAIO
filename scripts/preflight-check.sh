@@ -250,7 +250,25 @@ fi
 # The worker's Claude login lives in a dedicated directory (R-025/R-026), never
 # the personal ~/.claude. If it is missing at `compose up`, Docker creates
 # root-owned directories in place of the single-file mounts.
+#
+# Which stack is being checked is read from COMPOSE_FILE (process env first, then
+# the env file), the variable Compose itself uses to pick its files. The
+# prod overlay (docker-compose.prod.yml) runs the slim image, which has no Claude
+# Code CLI and mounts no login, so there is nothing to check there. Self-host and
+# dev (no COMPOSE_FILE, or any other overlay) keep the full check. `make
+# preflight-prod` sets it; set it yourself when running the script by hand.
+uses_slim_prod_overlay() {
+    local files
+    files="${COMPOSE_FILE:-$(get_val COMPOSE_FILE)}"
+    files=":${files//,/:}:"
+    [[ "$files" == *"docker-compose.prod.yml:"* ]]
+}
+
 check_claude_login_dir() {
+    if uses_slim_prod_overlay; then
+        ok "Claude login dir check skipped — docker-compose.prod.yml runs the slim image (no Claude Code CLI, no login mounted); use an API backend"
+        return
+    fi
     local dir="${STUDYAIO_CLAUDE_LOGIN_DIR:-$(get_val STUDYAIO_CLAUDE_LOGIN_DIR)}"
     dir="${dir:-/opt/studyaio/claude-login}"
     if [[ ! -d "$dir" ]]; then

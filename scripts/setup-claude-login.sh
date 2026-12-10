@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # StudyAIO — dedicated Claude service-login directory (GL#8 / R-025 / R-026).
+# Self-host and dev only. The prod overlay (docker-compose.prod.yml) runs
+# the slim image with no Claude Code CLI and mounts no login: do not run this there.
+#
 #
 # The worker gets its Claude login from this directory and nothing else; it
 # never sees the operator's personal ~/.claude. The login is a long-lived token
