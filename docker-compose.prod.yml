@@ -50,7 +50,6 @@ x-claude-environment: &claude-environment
   # HOME is what the CLI child inherits; the image's own HOME (/app) is not
   # writable, so it points at a per-container tmpfs the CLI may write state to.
   HOME: /tmp/claude-home
-  CLAUDE_HOST_OAUTH_TOKEN_FILE: /run/claude-host/oauth-token
 
 services:
   ui:
@@ -89,6 +88,10 @@ services:
       - ./data:/app/data
     environment:
       <<: [*worker-environment, *claude-environment]
+      # The slim image carries no Claude CLI and this overlay mounts no login, so
+      # the base file's login paths are inert here. Drop them per key.
+      CLAUDE_HOST_OAUTH_TOKEN_FILE: !reset null
+      CLAUDE_HOST_CREDENTIALS_FILE: !reset null
       WORKER_METRICS_PORT: "9101"
       PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus
     # Loopback only: a host-local scraper reaches it, nothing else. Each pool has
@@ -106,6 +109,10 @@ services:
       - ./data:/app/data
     environment:
       <<: [*worker-environment, *claude-environment]
+      # The slim image carries no Claude CLI and this overlay mounts no login, so
+      # the base file's login paths are inert here. Drop them per key.
+      CLAUDE_HOST_OAUTH_TOKEN_FILE: !reset null
+      CLAUDE_HOST_CREDENTIALS_FILE: !reset null
       WORKER_METRICS_PORT: "9101"
       PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus
     # Loopback only: a host-local scraper reaches it, nothing else. Each pool has
