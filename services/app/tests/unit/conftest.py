@@ -258,3 +258,27 @@ def _reset_sse_exit_event():
     AppStatus.should_exit_event = None
     yield
     AppStatus.should_exit_event = None
+
+
+@pytest.fixture(autouse=True)
+def _reset_structlog_state():
+    """Un-cache module loggers so ``capture_logs`` always sees them (R-065).
+
+    ``configure_logging`` sets ``cache_logger_on_first_use=True``. Any test that
+    runs it (the safety tier does, and restores only the config) leaves every
+    module-level ``structlog.get_logger()`` that logged meanwhile bound to the
+    real processor chain, so a later ``capture_logs()`` captures nothing. A lazy
+    proxy caches by storing ``bind`` on the instance; dropping that attribute
+    makes it resolve the current config again.
+    """
+    import sys
+
+    from structlog._config import BoundLoggerLazyProxy
+
+    for module in list(sys.modules.values()):
+        if not getattr(module, "__name__", "").startswith("app."):
+            continue
+        for value in list(vars(module).values()):
+            if isinstance(value, BoundLoggerLazyProxy):
+                value.__dict__.pop("bind", None)
+    yield
