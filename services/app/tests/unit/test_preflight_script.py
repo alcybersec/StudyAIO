@@ -273,6 +273,37 @@ class TestClaudeLoginDir:
         assert result.returncode == 1
         assert "is missing" in result.stdout
 
+    def test_prod_overlay_skips_the_check_even_with_dir_missing(self, tmp_path):
+        """The prod overlay runs the slim image: no CLI, no login to validate."""
+        result = self._run_cc(
+            tmp_path,
+            tmp_path / "nope",
+            COMPOSE_FILE="docker-compose.yml:docker-compose.prod.yml",
+        )
+        assert result.returncode == 0, result.stdout
+        assert "check skipped" in result.stdout
+        assert "is missing" not in result.stdout
+
+    def test_prod_overlay_in_env_file_also_skips(self, tmp_path):
+        env = _write_env(
+            tmp_path,
+            AGENT_BACKEND="claude_code",
+            COMPOSE_FILE="docker-compose.yml:docker-compose.prod.yml",
+        )
+        result = _run(env, {"STUDYAIO_CLAUDE_LOGIN_DIR": str(tmp_path / "nope")})
+        assert result.returncode == 0, result.stdout
+        assert "check skipped" in result.stdout
+
+    def test_selfhosted_overlay_still_fails_on_missing_dir(self, tmp_path):
+        result = self._run_cc(
+            tmp_path,
+            tmp_path / "nope",
+            COMPOSE_FILE="docker-compose.yml:docker-compose.selfhosted.yml",
+        )
+        assert result.returncode == 1
+        assert "is missing" in result.stdout
+        assert "check skipped" not in result.stdout
+
     def test_world_readable_dir_fails(self, tmp_path, login_dir):
         login_dir.chmod(0o755)
         result = self._run_cc(tmp_path, login_dir)

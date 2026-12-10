@@ -480,8 +480,9 @@ tar xzf backups/studyaio_20260306_data.tar.gz
 Before deploying, validate your `.env` file:
 
 ```bash
-make preflight
-# Or: bash scripts/preflight-check.sh
+make preflight          # self-host / dev
+make preflight-prod     # homelab prod overlay (slim image: skips the Claude login check)
+# Or: bash scripts/preflight-check.sh  (reads COMPOSE_FILE from the env or .env to tell the stacks apart)
 ```
 
 This checks for common misconfigurations: default JWT secrets, insecure cookie settings, exposed OpenAPI docs, and more.
@@ -650,6 +651,14 @@ non-zero `celery` that never drains means no worker is consuming it.
 
 ## Claude service login
 
+> **Self-host and dev only.** The homelab prod overlay (`docker-compose.prod.yml`)
+> runs the slim image (`studyaio-api-slim`), which has **no Claude Code CLI** and
+> mounts **no Claude login**. Nothing in this section applies there: do not run
+> `setup-claude-login.sh` and do not create the login directory. Prod users pick an
+> API backend (`anthropic_api`, `openai`, `ollama`; also `zai`), set per user in
+> Settings or as the instance default via `AGENT_BACKEND`. `make preflight-prod`
+> skips the login-dir check for that stack.
+
 The `claude_code` backend needs a Claude login in the worker. It comes from a
 **dedicated directory**, not the operator's personal `~/.claude`, and is a
 **long-lived token** (`claude setup-token`, R-026) so nothing needs refreshing.
@@ -671,8 +680,8 @@ claude setup-token                              # prints a token once; copy it
 #    stack. Do not hand-run `docker compose up` on the host (a manual `up` caused
 #    prod drift); CI pins IMAGE_TAG and uses the same compose files every time.
 # 5. Verify after that deploy: preflight, then the worker's view of the dir (read-only exec)
-bash scripts/preflight-check.sh                 # dir exists, not world-readable, oauth-token is 0600
-docker compose -f docker-compose.yml -f docker-compose.prod.yml exec worker ls /run/claude-host
+bash scripts/preflight-check.sh                 # self-host/dev: dir exists, not world-readable, oauth-token is 0600
+docker compose -f docker-compose.yml -f docker-compose.selfhosted.yml exec worker ls /run/claude-host
 ```
 
 To use another path, set `STUDYAIO_CLAUDE_LOGIN_DIR` in the deploy `.env` and

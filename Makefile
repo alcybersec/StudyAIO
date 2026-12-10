@@ -1,4 +1,4 @@
-.PHONY: bootstrap up down logs test test-unit test-floor test-integration test-golden test-e2e migrate shell db status build clean ingest import-v0 seed seed-demo lint-python lint-python-fix coverage up-prod down-prod build-prod up-selfhosted down-selfhosted backup restore preflight ensure-admin
+.PHONY: bootstrap up down logs test test-unit test-floor test-integration test-golden test-e2e migrate shell db status build clean ingest import-v0 seed seed-demo lint-python lint-python-fix coverage up-prod down-prod build-prod up-selfhosted down-selfhosted backup restore preflight preflight-prod ensure-admin
 
 # === Docker ===
 up:
@@ -38,6 +38,10 @@ restore:
 # === Pre-flight ===
 preflight:
 	bash scripts/preflight-check.sh
+
+# Same checks for the homelab prod overlay (slim image, no Claude login).
+preflight-prod:
+	COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml bash scripts/preflight-check.sh
 
 ensure-admin:
 	@if [ -z "$(email)" ]; then echo "Usage: make ensure-admin email=you@example.com"; exit 1; fi
