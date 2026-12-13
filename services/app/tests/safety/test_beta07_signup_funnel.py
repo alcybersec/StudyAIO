@@ -27,8 +27,9 @@ Already true (plain tests):
   before it creates a user or sends mail;
 * login and forgot-password answer identically for an unknown and a known
   address (body and status);
-* the SPA's security headers survive nginx's ``add_header`` inheritance on the
-  page that serves ``index.html``.
+* the SPA's security headers survive nginx's ``add_header`` inheritance: they
+  live in one snippet the UI image installs, included at server level and in
+  every location that sets its own header (``index.html``'s location sets none).
 
 Resolved by BETA-08 (plain tests): F1 the login timing oracle, F2 the
 forgot-password timing oracle, F3 OAuth sign-up ignoring ``REGISTRATION_MODE``, F4
@@ -59,6 +60,8 @@ AUTH_API = APP_ROOT / "api" / "auth.py"
 DEPS = APP_ROOT / "api" / "deps.py"
 USER_SERVICE = APP_ROOT / "services" / "user_service.py"
 NGINX_CONF = SERVICE_ROOT.parent / "ui" / "nginx.conf"
+NGINX_HEADERS_SNIPPET = SERVICE_ROOT.parent / "ui" / "nginx-security-headers.conf"
+UI_DOCKERFILE = SERVICE_ROOT.parent / "ui" / "Dockerfile"
 
 #: Funnel routes with a JSON body. A body a cross-site form can send must be refused.
 JSON_FUNNEL_ROUTES = (
@@ -328,32 +331,142 @@ async def test_beta07_forgot_password_answers_alike_for_unknown_and_known(no_ove
 # ── the SPA's headers ───────────────────────────────────────────────────
 
 
-def _nginx_blocks(conf: str) -> dict[str, str]:
-    blocks = {}
+#: Every security header the UI may set. They live only in the snippet; a copy of
+#: any of them in nginx.conf is a second source that drifts from it.
+SECURITY_HEADER_NAMES = frozenset(
+    {
+        "content-security-policy",
+        "cross-origin-embedder-policy",
+        "cross-origin-opener-policy",
+        "cross-origin-resource-policy",
+        "permissions-policy",
+        "referrer-policy",
+        "strict-transport-security",
+        "x-content-type-options",
+        "x-frame-options",
+        "x-xss-protection",
+    }
+)
+_ADD_HEADER = re.compile(r"\badd_header\s+([A-Za-z0-9-]+)\s+(\"[^\"]*\"|'[^']*'|\S+)([^;]*);")
+_INCLUDE = re.compile(r"\binclude\s+([^;\s]+)\s*;")
+
+
+def _strip_comments(text: str) -> str:
+    """Drop ``#`` comments, so a commented-out directive never counts."""
+    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+
+
+def _location_spans(conf: str) -> list[tuple[str, int, int, int]]:
+    """``(name, block start, body start, body end)`` for each top-level location."""
+    spans, pos = [], 0
     for match in re.finditer(r"location\s+([^{]+)\{", conf):
+        if match.start() < pos:
+            continue
         depth, i = 1, match.end()
         while depth:
             depth += {"{": 1, "}": -1}.get(conf[i], 0)
             i += 1
-        blocks[match.group(1).strip()] = conf[match.end() : i - 1]
-    return blocks
+        spans.append((match.group(1).strip(), match.start(), match.end(), i - 1))
+        pos = i
+    return spans
+
+
+def _nginx_blocks(conf: str) -> dict[str, str]:
+    return {name: conf[body:end] for name, _, body, end in _location_spans(conf)}
+
+
+def _server_level(conf: str) -> str:
+    """The server block's own directives, with every ``location`` block cut out."""
+    out, pos = [], 0
+    for _, start, _, end in _location_spans(conf):
+        out.append(conf[pos:start])
+        pos = end + 1
+    out.append(conf[pos:])
+    return "".join(out)
+
+
+def _nginx_conf() -> str:
+    return _strip_comments(NGINX_CONF.read_text(encoding="utf-8"))
+
+
+def _snippet_headers() -> dict[str, tuple[str, str]]:
+    """Header name (lower case) -> (value as written, trailing flags), from the snippet."""
+    snippet = _strip_comments(NGINX_HEADERS_SNIPPET.read_text(encoding="utf-8"))
+    return {m.group(1).lower(): (m.group(2), m.group(3)) for m in _ADD_HEADER.finditer(snippet)}
+
+
+def _snippet_install_path() -> str:
+    """Where the UI image's final stage copies the snippet (its ``COPY`` target)."""
+    dockerfile = _strip_comments(UI_DOCKERFILE.read_text(encoding="utf-8"))
+    final_stage = re.split(r"(?im)^\s*FROM\s", dockerfile)[-1]
+    targets = []
+    for line in final_stage.splitlines():
+        words = line.split()
+        if not words or words[0].upper() != "COPY":
+            continue
+        args = [w for w in words[1:] if not w.startswith("--")]
+        if NGINX_HEADERS_SNIPPET.name in args[:-1]:
+            targets.append(args[-1])
+    assert len(targets) == 1, f"the UI image must COPY {NGINX_HEADERS_SNIPPET.name} once: {targets}"
+    return targets[0]
 
 
 def test_beta07_spa_shell_keeps_its_security_headers():
     """The login page is public: no framing, no token in a cross-origin Referer.
 
-    nginx drops every server-level ``add_header`` in a location that declares its
-    own, so the location serving ``index.html`` must declare none.
+    The values live in one snippet, included at server level. nginx drops every
+    server-level ``add_header`` in a location that declares its own, so the
+    location serving ``index.html`` must declare none.
     """
-    conf = NGINX_CONF.read_text(encoding="utf-8")
-    server_level = conf.split("location", 1)[0]
-    assert re.search(r'add_header X-Frame-Options "DENY" always;', server_level)
-    assert "frame-ancestors 'none'" in server_level
-    assert re.search(r'add_header Referrer-Policy "strict-origin-when-cross-origin"', server_level)
-    assert "form-action 'self'" in server_level
+    headers = _snippet_headers()
+    frame = headers.get("x-frame-options")
+    assert frame is not None and frame[0] == '"DENY"' and "always" in frame[1].split(), frame
+    referrer = headers.get("referrer-policy")
+    assert referrer is not None and referrer[0] == '"strict-origin-when-cross-origin"', referrer
+    csp = headers.get("content-security-policy")
+    assert csp is not None, "the snippet lost its Content-Security-Policy"
+    assert "frame-ancestors 'none'" in csp[0]
+    assert "form-action 'self'" in csp[0]
+
+    conf = _nginx_conf()
+    assert _snippet_install_path() in _INCLUDE.findall(_server_level(conf)), (
+        "the server block no longer includes the security-header snippet"
+    )
     spa = _nginx_blocks(conf).get("/")
     assert spa is not None and "try_files" in spa, "the SPA fallback location moved"
     assert "add_header" not in spa, "location / would drop the server-level security headers"
+
+
+def test_beta07_every_header_setting_location_includes_the_security_snippet():
+    """A location with its own ``add_header`` inherits none from the server block.
+
+    So each such location includes the snippet itself; a new location that adds a
+    header without it would serve its responses with no security headers at all.
+    """
+    path = _snippet_install_path()
+    setting = {n: b for n, b in _nginx_blocks(_nginx_conf()).items() if "add_header" in b}
+    assert setting, "no location sets a header: the parse broke, not the config"
+    missing = sorted(name for name, body in setting.items() if path not in _INCLUDE.findall(body))
+    assert not missing, f"these locations drop the security headers: {missing}"
+
+
+def test_beta07_ui_image_installs_the_security_snippet_where_nginx_includes_it():
+    """The include names a path inside the image; the Dockerfile must put the snippet there."""
+    path = _snippet_install_path()
+    includes = set(_INCLUDE.findall(_nginx_conf()))
+    assert includes == {path}, f"nginx includes {sorted(includes)}, the image installs {path}"
+
+
+def test_beta07_security_headers_live_only_in_the_snippet():
+    """A literal security header in nginx.conf is a second copy that drifts."""
+    names = _snippet_headers().keys()
+    assert names >= {"x-frame-options", "referrer-policy", "content-security-policy"}, names
+    stray = sorted(
+        m.group(0)
+        for m in _ADD_HEADER.finditer(_nginx_conf())
+        if m.group(1).lower() in SECURITY_HEADER_NAMES | names
+    )
+    assert not stray, f"security headers outside the snippet: {stray}"
 
 
 # ── BETA-08: the conditions BETA-07 raised, now fixed ───────────────────
