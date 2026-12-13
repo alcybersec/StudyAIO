@@ -20,6 +20,25 @@
 # GHCR_OWNER / IMAGE_TAG are read from the environment (or .env). The deploy
 # pipeline pins IMAGE_TAG to the built commit SHA.
 
+# Runtime hardening (D30-06, CT-03/CT-06). Every service drops all capabilities,
+# refuses privilege gain through setuid binaries, and rotates its json-file log
+# so a chatty container cannot fill the host disk. Services that provably need a
+# capability add exactly that back (db and redis below).
+# TODO(D30-06 follow-up): memory caps (mem_limit) once a pipeline run has been
+# measured; the metrics window held no run, so there is no peak to calibrate from.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-hardened: &hardened
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: *logging
+
 x-worker-deploy: &worker-deploy
   image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
   pull_policy: always
@@ -53,11 +72,18 @@ x-claude-environment: &claude-environment
 
 services:
   ui:
+    <<: *hardened
+    # Read-only rootfs: nginx-unprivileged writes only its pid file and temp
+    # dirs, all under /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp
     image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-ui:${IMAGE_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
 
   api:
+    <<: *hardened
     image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
@@ -82,7 +108,7 @@ services:
 
   worker:
     # Pipeline pool (upload chain). Concurrency unchanged from the single worker.
-    <<: *worker-deploy
+    <<: [*worker-deploy, *hardened]
     command: celery -A app.worker:celery_app worker --loglevel=info -Q pipeline,celery -n pipeline@%h --concurrency=4
     volumes: !override
       - ./data:/app/data
@@ -103,7 +129,7 @@ services:
 
   worker-ondemand:
     # On-demand AI pool.
-    <<: *worker-deploy
+    <<: [*worker-deploy, *hardened]
     command: celery -A app.worker:celery_app worker --loglevel=info -Q ai_ondemand -n ondemand@%h --concurrency=2
     volumes: !override
       - ./data:/app/data
@@ -126,7 +152,7 @@ services:
     # Maintenance pool: beat jobs, backups, re-embedding. No Claude login (it
     # still gets .env, so instance AI keys and SETTINGS_ENCRYPTION_KEY). Runs as
     # the image user, set in docker-compose.yml.
-    <<: *worker-deploy
+    <<: [*worker-deploy, *hardened]
     command: celery -A app.worker:celery_app worker --loglevel=info -Q maintenance -n maintenance@%h --concurrency=1
     volumes: !override
       - ./data:/app/data
@@ -147,6 +173,7 @@ services:
       - /tmp/prometheus:mode=1777
 
   beat:
+    <<: *hardened
     image: ghcr.io/${GHCR_OWNER:-alcybersec}/studyaio-api-slim:${IMAGE_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
@@ -154,9 +181,26 @@ services:
       - ./data:/app/data
 
   db:
+    <<: *hardened
+    # The postgres entrypoint starts as root, fixes ownership of the data dir
+    # and drops to the postgres user with gosu: CHOWN/FOWNER/DAC_OVERRIDE for the
+    # ownership pass, SETUID/SETGID for the drop. Measured: it fails without
+    # DAC_OVERRIDE ("find: Permission denied" on the data dir).
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     restart: unless-stopped
     ports: !override []
 
   redis:
+    <<: *hardened
+    # The redis entrypoint starts as root and drops to the redis user: SETUID and
+    # SETGID only (measured; nothing else is needed on a redis-owned /data).
+    cap_add:
+      - SETGID
+      - SETUID
     restart: unless-stopped
     ports: !override []
