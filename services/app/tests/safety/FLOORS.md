@@ -338,6 +338,36 @@ the guard returning early for non-root; the `CLAUDE_CLI_UID` check moved after t
 the opt-in defaulted `true` in `prod.yml`; `HOME: /root`; the HOME tmpfs at `0755`; `chmod 750` in the
 preflight hint; `USER root` appended to the Dockerfile.
 
+### Container runtime hardening (M35-D30-06, audit CT-03/CT-06; devops `ba27add`, pin D30-06b)
+
+A compromised container (a parser RCE on an upload, a bad image) must have no capability to escalate with
+before it reaches the operator's keys or another user's rows. `test_floor2_compose_hardening.py` renders the
+three deployed stacks, `docker-compose.yml` + `prod`, + `selfhosted`, and + `selfhosted` + `production`, with
+the shared merge in `test_floor2_worker_pools_nonroot.py` (extended in D30-06b: `cap_add`, `cap_drop` and
+`security_opt` append and de-duplicate, `logging` options merge under the same driver, as compose does),
+and cross-checks every hardening field against `docker compose config` when docker is present.
+
+**Scope (floor decision, D30-06b).** `docker-compose.yml` alone, the dev stack, is exempt: it builds from
+source with bind mounts and `--reload` and is not a deployment target. Nothing pins it unhardened. Every
+other tracked compose file must be an overlay of a hardened stack or exempt by name, so a new overlay fails
+until it is classified. One stricter-than-compose reading: a `!reset` written next to `<<: *hardened` in the
+same service fails here, though compose v5.6.1 lets the anchor refill the key. The declared intent is the
+regression.
+
+| Test | Fails when |
+|---|---|
+| `test_floor2_compose_hardening.py::test_floor2_every_service_is_hardened[<check>-<stack>]` | For any service of a hardened stack (a new one included): `no_new_privileges`, `security_opt` lacks `no-new-privileges` on, or also sets it off; `confinement`, `privileged: true`, `seccomp`/`apparmor`/`systempaths` `unconfined` or `label=disable`; `cap_drop_all`, `ALL` is not in `cap_drop`; `cap_add_allowlisted`, `cap_add` (case and `CAP_` prefix normalised) goes beyond `CAP_ADD_ALLOWED` (db: CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID; redis: SETGID, SETUID; any other service: nothing); `read_only`, `ui` is not `read_only: true`; `log_rotation`, the `logging` driver is not `json-file` or `max-size`/`max-file` is unset or interpolates to empty. |
+| `…::test_floor2_hardening_scope_covers_every_deployable_compose_file`, `…::test_floor2_hardened_stack_renders_every_known_service[<stack>]` | A tracked compose file is neither in `HARDENED_STACKS` nor in `EXEMPT_FILES`; anything but the dev stack is exempt; a stack names an untracked file; a stack loses one of the eight services (a vacuous render). |
+| `…::test_floor2_hardening_pin_catches_an_overlay_that_strips_it[<mutation>]` | One of thirteen text mutations of the real overlays is not caught by the check it targets: the anchor dropped from `worker`; `SYS_ADMIN` on `api`; `cap_drop: !reset []` on `beat` (next to the anchor in prod, and in `production.yml` where compose honours it); `cap_drop: !override [MKNOD]`; `read_only` removed from `ui`; a new unhardened service; `security_opt: !override [seccomp=unconfined]`; `no-new-privileges:false` appended; `logging: !reset null`; `privileged: true`; a lowercase `sys_ptrace` on redis; a `local` log driver. |
+| `…::test_floor2_hardening_merge_unions_caps_and_merges_logging_like_compose`, `…::test_floor2_hardening_detector_rejects[…]`, `…::test_floor2_hardening_detector_accepts[…]`, `…::test_floor2_hardening_render_matches_docker_compose_config[<stack>]` | Guards the guard: the merge stops appending caps or merging log options as compose does (values taken from `docker compose config`), a detector accepts a weak service or rejects a valid spelling, or the render disagrees with compose on any hardening field. |
+
+Mutation-checked in D30-06b on the real files (restored after each): the anchor removed from `worker` in
+prod (3 red: no-new-privileges, cap_drop, log rotation), `cap_add: [SYS_ADMIN]` on `api` (cap_add red),
+`cap_drop: !reset []` on `beat` (cap_drop red; the compose cross-check also red, the stricter reading above),
+`read_only` dropped from `ui` (read_only red), a new `sidecar` service in prod (3 red), `cap_drop: !reset []`
+on `beat` in `production.yml` (red, compose agrees), `security_opt: !override [seccomp=unconfined]` on `api`
+in self-host (4 red across both self-host stacks).
+
 ### Third-party tokens and the TOTP seed at rest (SEC-005, `models.secrets-at-rest v1`; backend `4daef70`, data `9ecd47a` on `hold/m34-sec005`)
 
 `oauth_accounts.access_token`/`refresh_token`, `calendar_syncs.access_token`/`refresh_token` and
