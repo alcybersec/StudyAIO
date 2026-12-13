@@ -64,6 +64,8 @@ ROOTISH = {"0", "root"}
 FORBIDDEN_HOMES = ("/", "/root", "/app")
 FORBIDDEN_HOME_PARENTS = ("/app/data", "/run/claude-host", "/root/.claude", "/root")
 OPT_IN = "CLAUDE_CLI_SHARED_UID_ACCEPTED"
+#: Service keys compose merges by appending and de-duplicating, not replacing.
+UNION_SEQUENCES = frozenset({"cap_add", "cap_drop", "security_opt"})
 
 
 # ── compose merge ────────────────────────────────────────────────────────
@@ -98,6 +100,21 @@ def _merge_service(base: dict, over: dict) -> dict:
             merged = {e.split(":", 1)[0]: e for e in _tmpfs_list(out.get(key))}
             merged.update({e.split(":", 1)[0]: e for e in _tmpfs_list(value)})
             out[key] = list(merged.values())
+        elif key in UNION_SEQUENCES:
+            # compose appends overlay entries and drops duplicates (D30-06).
+            out[key] = list(dict.fromkeys([*(out.get(key) or []), *value]))
+        elif key == "logging" and isinstance(out.get(key), dict) and isinstance(value, dict):
+            # Same (or unnamed) driver: options merge. Another driver: options replaced.
+            old = out[key]
+            same = value.get("driver") in (None, old.get("driver"))
+            options = {**(old.get("options") or {}), **(value.get("options") or {})}
+            out[key] = {
+                **old,
+                **value,
+                "options": options if same else copy.deepcopy(value.get("options")),
+            }
+            if out[key]["options"] is None:
+                del out[key]["options"]
         elif isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key] = {**out[key], **value}
         else:
