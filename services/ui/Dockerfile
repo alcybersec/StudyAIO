@@ -41,6 +41,7 @@ RUN sed -i '/application\/javascript/s/;/ mjs;/' /etc/nginx/mime.types
 
 # Copy custom nginx config
 COPY nginx.conf /etc/nginx/conf.d/studyaio.conf
+COPY nginx-security-headers.conf /etc/nginx/snippets/security-headers.conf
 
 # OCI image labels
 LABEL org.opencontainers.image.source="https://github.com/alcybersec/StudyAIO"
